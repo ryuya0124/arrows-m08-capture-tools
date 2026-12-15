@@ -21,10 +21,10 @@ class GuardStatusProvider : ContentProvider() {
         if (method != REPORT || extras == null) return null
         val host = extras.getString("host") ?: return null
         val caller = Binder.getCallingUid()
-        val expected =
+        val direct = host == Settings.SYSTEM && caller == Process.SYSTEM_UID
+        val expected = if (direct) Process.SYSTEM_UID else
             when (host) {
-                Settings.SYSTEM -> 1000
-                "systemui" ->
+                Settings.SYSTEM, "systemui" ->
                     try {
                         ctx.packageManager.getPackageUid(Settings.SYSTEM_UI, 0)
                     } catch (error: PackageManager.NameNotFoundException) {
@@ -33,14 +33,17 @@ class GuardStatusProvider : ContentProvider() {
                 else -> return null
             }
         if (caller != Process.myUid() && caller != expected) throw SecurityException("報告元が異なります")
+        // 更新前のシステムからの直接報告にも対応し、中継時だけ報告元の PID を使用する。
+        val callerPid = if (host == Settings.SYSTEM && !direct) null else Binder.getCallingPid()
+        val report = GuardReport.fromBundle(extras, callerPid) ?: return null
         store(ctx)
             .edit()
-            .putInt("$host.pid", Binder.getCallingPid())
-            .putInt("$host.version", extras.getInt("version", -1))
-            .putInt("$host.strikes", extras.getInt("strikes"))
-            .putBoolean("$host.blocked", extras.getBoolean("blocked"))
-            .putString("$host.source", extras.getString("source"))
-            .putLong("$host.epoch", extras.getLong("epoch"))
+            .putInt("$host.pid", report.pid)
+            .putInt("$host.version", report.version)
+            .putInt("$host.strikes", report.strikes)
+            .putBoolean("$host.blocked", report.blocked)
+            .putString("$host.source", report.source)
+            .putLong("$host.epoch", report.epoch)
             .apply()
         return Bundle.EMPTY
     }

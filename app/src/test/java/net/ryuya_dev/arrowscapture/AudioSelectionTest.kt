@@ -65,4 +65,20 @@ class AudioSelectionTest {
         assertNull(AudioSelection.allowedUid(1, -1, -1, 12500))
         assertNull(AudioSelection.allowedUid(1, 10001, 10001, -2))
     }
+
+    @Test
+    fun oldestChoiceIsEvictedAndNextExpiryTracksRenewals() {
+        val targets = List(65) { AudioSelection.Target(Any(), it) }
+        targets.take(64).forEach { choices.remember(it, true) }
+        now += 10
+        choices.remember(targets[0], true)
+        choices.remember(targets.last(), true)
+        assertFalse(choices.take(targets[1], false))
+        assertEquals(AudioSelection.TTL - 10, choices.delayUntilExpiry())
+        now = AudioSelection.TTL
+        assertEquals(10L, choices.delayUntilExpiry())
+        assertTrue(choices.take(targets.first(), false))
+        assertTrue(choices.take(targets.last(), false))
+        assertNull(choices.delayUntilExpiry())
+    }
 }

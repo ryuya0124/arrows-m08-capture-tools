@@ -32,7 +32,9 @@ class Access(val loader: ClassLoader, private val bindings: Map<String, String>)
             .apply { isAccessible = true }
 }
 
-private val fields = ConcurrentHashMap<Pair<Class<*>, String>, Field>()
+private const val CACHE_LIMIT = 256
+private object MissingField
+private val fields = ConcurrentHashMap<Pair<Class<*>, String>, Any>()
 private val methods = ConcurrentHashMap<Pair<Class<*>, String>, Method>()
 
 private fun Class<*>.findMethod(name: String, vararg types: Class<*>): Method {
@@ -46,8 +48,18 @@ private fun Class<*>.findMethod(name: String, vararg types: Class<*>): Method {
     throw NoSuchMethodException("${this.name}.$name${types.contentToString()}")
 }
 
-private fun Any.member(name: String): Field =
-    fields.computeIfAbsent(javaClass to name) {
+internal fun clearAccessCaches() {
+    fields.clear()
+    methods.clear()
+}
+
+internal fun cachedFieldCount() = fields.size
+
+private fun Any.memberOrNull(name: String): Field? {
+    val key = javaClass to name
+    fields[key]?.let { return it as? Field }
+    if (fields.size >= CACHE_LIMIT) fields.clear()
+    return fields.computeIfAbsent(key) {
         for (owner in generateSequence<Class<*>>(javaClass) { it.superclass }) {
             try {
                 return@computeIfAbsent owner.getDeclaredField(name).apply { isAccessible = true }
@@ -55,8 +67,14 @@ private fun Any.member(name: String): Field =
                 // 親クラスの宣言も調べる。
             }
         }
-        throw NoSuchFieldException("${javaClass.name}.$name")
-    }
+        MissingField
+    } as? Field
+}
+
+private fun Any.member(name: String) =
+    memberOrNull(name) ?: throw NoSuchFieldException("${javaClass.name}.$name")
+
+internal fun Any.optional(name: String): Any? = memberOrNull(name)?.get(this)
 
 fun Any.read(name: String): Any? = member(name).get(this)
 
@@ -67,7 +85,7 @@ fun Any.write(name: String, value: Any) = member(name).set(this, value)
 /** 機種によって存在しないミラー一覧は、更新できる型の場合だけ置き換える。 */
 internal fun Any.replaceOptionalCollection(name: String, element: Any) {
     runCatching {
-        val field = member(name)
+        val field = memberOrNull(name) ?: return
         if (!Collection::class.java.isAssignableFrom(field.type)) return
         val replacement = arrayListOf(element)
         if (!Modifier.isFinal(field.modifiers) && field.type.isInstance(replacement)) {
@@ -93,6 +111,7 @@ fun Any.call(name: String, vararg args: Any): Any? {
                 }
             }
             .toTypedArray()
+    if (methods.size >= CACHE_LIMIT) methods.clear()
     val method =
         methods.computeIfAbsent(javaClass to (name + types.contentToString())) {
             javaClass.findMethod(name, *types).apply { isAccessible = true }

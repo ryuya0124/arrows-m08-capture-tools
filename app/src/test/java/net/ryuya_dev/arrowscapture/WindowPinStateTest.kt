@@ -43,4 +43,15 @@ class WindowPinStateTest {
         assertNull(state.activity { Any() })
         assertFalse(state.beginStop())
     }
+
+    @Test
+    fun restrictedWaitAndStopNeverReopenTheFullTask() {
+        val state = WindowPinState()
+        state.restrict()
+        assertNull(state.activity { null })
+        assertTrue(state.mustStop(pin = false))
+        assertTrue(state.beginStop())
+        assertTrue(state.mustStop(pin = true))
+        assertNull(state.activity { error("停止中に対象を選び直しました") })
+    }
 }

@@ -21,7 +21,7 @@ class DexFeatureCache(
             val path = File(it)
             "$it:${path.length()}:${path.lastModified()}"
         } + "|${Build.FINGERPRINT}|${Build.VERSION.SDK_INT}"
-    private val key = "1|${BuildConfig.VERSION_CODE}|$signature"
+    private val results = FeatureResults(file, "2|${BuildConfig.VERSION_CODE}|$signature")
 
     companion object {
         fun validBindings(system: Boolean, bindings: Map<String, String>): Boolean {
@@ -30,31 +30,33 @@ class DexFeatureCache(
         }
     }
 
-    fun read(system: Boolean): Map<String, String>? =
-        runCatching {
-                val props = HostFiles.read(file)
-                if (props.remove("signature") != key) return null
-                props.stringPropertyNames()
-                    .associateWith { props.getProperty(it) }
-                    .takeIf { validBindings(system, it) }
-            }
-            .getOrNull()
+    fun read(system: Boolean) = runCatching { results.read(system) }.getOrNull()
 
-    /** 同じホストの検索を一つのブリッジで済ませる。失敗時は次回起動で再試行する。 */
-    fun resolveFeaturesBatch(system: Boolean): Map<String, String> {
-        ensureNativeLoaded()
-        val result =
+    fun rejectBindings() {
+        runCatching { results.reject() }
+            .onFailure { Log.w(Settings.LOG_TAG, "解析失敗を保存できませんでした", it) }
+    }
+
+    fun resolveFeaturesBatch(system: Boolean, permitsWork: () -> Boolean): Map<String, String> {
+        val result = try {
+            // 負荷による中断を解析失敗として保存しない。
+            if (!permitsWork()) return emptyMap()
+            ensureNativeLoaded()
+            if (!permitsWork()) return emptyMap()
             DexKitBridge.create(apk).use { bridge ->
+                if (!permitsWork()) return emptyMap()
                 bridge.setThreadNum(2)
                 if (system) CaptureBindings.framework(bridge) else CaptureBindings.systemUi(bridge)
             }
-        runCatching {
-                HostFiles.update(file) {
-                    it.clear()
-                    it["signature"] = key
-                    it.putAll(result)
-                }
-            }
+        } catch (error: Throwable) {
+            rejectBindings()
+            throw error
+        }
+        if (!validBindings(system, result)) {
+            rejectBindings()
+            return emptyMap()
+        }
+        runCatching { results.save(result) }
             .onFailure { Log.w(Settings.LOG_TAG, "解析結果を保存できませんでした", it) }
         return result
     }
@@ -65,5 +67,48 @@ class DexFeatureCache(
             return
         val embedded = "${module.sourceDir}!/lib/arm64-v8a/libdexkit.so"
         if (runCatching { System.load(embedded) }.isFailure) System.loadLibrary("dexkit")
+    }
+}
+
+/** 空の結果は反射へ直行し、期限切れと署名変更時だけ再解析する。 */
+internal class FeatureResults(
+    private val file: File,
+    private val key: String,
+    private val now: () -> Long = System::currentTimeMillis,
+) {
+    fun read(system: Boolean): Map<String, String>? {
+        val props = HostFiles.read(file)
+        if (props.remove("signature") != key) return null
+        val retryAt = props.getProperty("retryAt")?.toLongOrNull()
+        if (retryAt != null) {
+            return if (retryAt - now() in 1..MAX_DELAY) emptyMap() else null
+        }
+        return props.stringPropertyNames().associateWith { props.getProperty(it) }
+            .takeIf { DexFeatureCache.validBindings(system, it) }
+    }
+
+    fun reject() {
+        HostFiles.update(file) { props ->
+            val previous = if (props["signature"] == key)
+                props.getProperty("failures")?.toIntOrNull() ?: 0 else 0
+            val failures = previous.coerceIn(0, 6) + 1
+            val delay = (1_800_000L shl (failures - 1)).coerceAtMost(MAX_DELAY)
+            props.clear()
+            props["signature"] = key
+            props["failures"] = failures.toString()
+            props["retryAt"] = (now() + delay).toString()
+        }
+    }
+
+    fun save(bindings: Map<String, String>) {
+        HostFiles.update(file) {
+            it.clear()
+            it["signature"] = key
+            it.putAll(bindings)
+        }
+    }
+
+    private companion object {
+        const val MAX_DELAY = 86_400_000L
     }
 }

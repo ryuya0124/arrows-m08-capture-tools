@@ -1,33 +1,108 @@
 package net.ryuya_dev.arrowscapture.hook
 
-import android.content.SharedPreferences
+import android.os.Bundle
 import android.util.Log
 import io.github.libxposed.api.XposedInterface
 import java.lang.reflect.Executable
+import java.util.concurrent.atomic.AtomicLong
 import net.ryuya_dev.arrowscapture.Option
 import net.ryuya_dev.arrowscapture.Settings
+import net.ryuya_dev.arrowscapture.guard.RuntimeHealthGuard
 
-/** 同じ世代のフックをひとまとめにし、登録途中の失敗時にまとめて解除する。 */
-class HostRuntime(val api: XposedInterface, val prefs: SharedPreferences) {
-    private val handles = mutableListOf<XposedInterface.HookHandle>()
-    @Volatile var ready = false
+/** 下位の実行数と上位の通過回数を一度に検査し、判定中に完了した処理も見逃さない。 */
+internal class CallbackGate {
+    private val state = AtomicLong()
 
-    fun value(option: Option) =
-        runCatching { prefs.getBoolean(option.key, option.initial) }.getOrElse { fallbackFor(option) }
-
-    fun active() = ready && value(Option.ENABLED)
-
-    @Synchronized
-    fun hook(target: Executable, strict: Boolean = false, callback: XposedInterface.Hooker) {
-        val builder = api.hook(target)
-        if (strict) builder.setExceptionMode(XposedInterface.ExceptionMode.PASSTHROUGH)
-        handles += builder.intercept(callback)
+    fun enter(): Boolean {
+        if (state.getAndIncrement() >= 0) return true
+        state.decrementAndGet()
+        return false
     }
 
-    @Synchronized
+    fun leave() {
+        state.addAndGet((1L shl 24) - 1)
+    }
+
+    fun retireIfIdle(idle: () -> Boolean): Boolean {
+        val before = state.get()
+        if (before < 0 || before and 0xffffffL != 0L || !idle()) return false
+        return state.compareAndSet(before, Long.MIN_VALUE)
+    }
+}
+
+/** 設定の読み取りは初期化スレッドだけで行う。登録をやり直す場合も世代は再利用しない。 */
+class HostRuntime internal constructor(
+    val api: XposedInterface,
+    private val health: RuntimeHealthGuard,
+    private val permitsWork: () -> Boolean,
+) {
+    private val handles = mutableListOf<XposedInterface.HookHandle>()
+    private val gate = CallbackGate()
+    @Volatile private var options = 0
+    @Volatile var ready = false
+        private set
+
+    fun updateOptions(prefs: Bundle) {
+        var bits = 0
+        for (option in Option.entries) {
+            if (runCatching { prefs.getBoolean(option.key, option.initial) }
+                    .getOrElse { fallbackFor(option) }) bits = bits or (1 shl option.ordinal)
+        }
+        options = bits
+    }
+
+    fun value(option: Option) = options and (1 shl option.ordinal) != 0
+    fun available() = ready && !health.tripped
+    fun active() = available() && value(Option.ENABLED)
+
+    internal fun deoptimizeIfSafe(target: Executable) {
+        if (permitsWork()) runCatching { api.deoptimize(target) }.onFailure(::warn)
+    }
+
+    fun activate() {
+        ready = true
+    }
+
+    fun retireIfIdle(idle: () -> Boolean): Boolean {
+        if (!gate.retireIfIdle(idle)) return false
+        ready = false
+        return true
+    }
+
+    fun runIfCurrent(cleanup: Boolean = false, action: () -> Unit) {
+        if (!ready || (!cleanup && health.tripped) || !gate.enter()) return
+        try {
+            if (ready && (cleanup || !health.tripped)) action()
+        } finally {
+            gate.leave()
+        }
+    }
+
+    fun hook(
+        target: Executable,
+        strict: Boolean = false,
+        onStop: XposedInterface.Hooker? = null,
+        callback: XposedInterface.Hooker,
+    ) {
+        val builder = api.hook(target)
+        if (strict) builder.setExceptionMode(XposedInterface.ExceptionMode.PASSTHROUGH)
+        handles += builder.intercept { chain ->
+            if (!ready || (health.tripped && onStop == null) || !gate.enter())
+                return@intercept chain.proceed()
+            try {
+                if (!ready) chain.proceed()
+                else if (health.tripped) {
+                    if (onStop == null) chain.proceed() else onStop.intercept(chain)
+                } else callback.intercept(chain)
+            } finally {
+                gate.leave()
+            }
+        }
+    }
+
     fun rollback() {
         ready = false
-        handles.forEach { runCatching { it.unhook() } }
+        handles.forEach { runCatching { it.unhook() }.onFailure(::warn) }
         handles.clear()
     }
 
@@ -38,10 +113,9 @@ internal fun fallbackFor(option: Option) = if (option == Option.ENABLED) false e
 
 interface HostHooks {
     fun install(access: Access)
-
     fun idleForHotReload(): Boolean
-
     fun settingsChanged()
-
-    fun dispose() {}
+    fun suspendHooks()
+    fun maintain() {}
+    fun dispose()
 }

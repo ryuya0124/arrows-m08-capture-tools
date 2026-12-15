@@ -1,4 +1,4 @@
-# Arrows Capture Tools
+# arrows Capture Tools
 
 [日本語](README.md)
 
@@ -18,11 +18,15 @@ In the stock app recording dialog, select internal audio or microphone plus inte
 
 ## Setup
 
-1. Install a signed APK on an M08 running Vector with libxposed API 102.
-2. Enable Arrows Capture Tools for the system framework (`system`) and `com.android.systemui`. Reboot after first activation.
+1. On an M08 running Vector with libxposed API 102, run `scripts/safe-install.sh -s <serial> <signed-apk>`. The check requires root access on the device.
+2. Enable arrows Capture Tools for the system framework (`system`) and `com.android.systemui`. Reboot after first activation.
 3. Open the app and tap **Refresh status**. Check both host PIDs, crash protection, and DexKit status. Once the initial scan finishes, start the stock recorder from Quick Settings.
 
-Stop recording and close the recording dialog before upgrading. Vector can hot-reload updates. The app also detects stale processes on connection. Tap **Refresh status** to retry a pending update. After three consecutive startup failures, hooks are disabled for that host on the next launch. Once the cause is resolved, use **Reset crash protection**.
+Stop recording and close the recording dialog before upgrading. Use the same script for updates. Automatic reload is disabled. **Refresh status** only runs diagnostics. Use **Check and reload pending updates** to retry pending processes.
+
+**If Vector dex2oat is contaminated, do not update APKs, compile, or reload. Fully reboot the device.** A soft restart or crash protection reset cannot clear contamination. Installation always requires a successful check. If the app lacks root access for a direct FD check, manual reload and crash protection reset remain available on a normal boot with no recorded contamination. After a soft restart, both actions require a successful check. Other installation methods bypass this check.
+
+After three consecutive startup failures, hooks are disabled for that host on the next launch. Once the cause is resolved, use **Reset crash protection**.
 
 ## Design
 
@@ -30,7 +34,7 @@ The module adapts rotation correction, window locking, and playback selection fr
 
 - In system_server, only SystemUI-owned recording mirrors are adjusted. The stock SurfaceControl transaction transforms all mirrors, including overlays. Window locking uses a single main window and hides it while the frame is empty during layout. No frame copies to the CPU or video re-encoding are required.
 - In SystemUI, the launch token and task ID identify a one-use audio choice for up to 60 seconds. For app-only playback, a permission-protected request verifies the active projection owner and resolves the target UID. The UID filter is applied while building playback capture.
-- Both hosts use the `arrows_capture_tools` RemotePreferences group. DexKit scans services.jar and SystemUI.apk in the background in their respective processes. Each host stores its resolution cache and crash guard in device-protected storage. A valid cache skips scanning. Known signatures provide a fallback if scanning fails.
+- SystemUI reads the `arrows_capture_tools` RemotePreferences group and sends settings to system_server via a permission-protected broadcast. Recording hooks register after the first settings update. DexKit scans services.jar and SystemUI.apk in the background in their respective processes. Each host stores its resolution cache and crash guard in device-protected storage. A valid cache skips scanning. Known signatures provide a fallback if scanning fails.
 
 ## Limitations
 

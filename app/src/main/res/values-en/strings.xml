@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">Arrows Capture Tools</string>
+    <string name="app_name">arrows Capture Tools</string>
     <string name="module_description">Customize the stock screen recorder on arrows Alpha.</string>
     <string name="audio_scope">Playback audio</string>
     <string name="audio_target">Selected app only</string>
@@ -41,4 +41,11 @@
     <string name="unavailable">Unavailable</string>
     <string name="diagnostic">%1$s · %2$s (strikes %3$d) · %4$s</string>
     <string name="reset_sent">Reset requested.</string>
+    <string name="reload">Check and reload pending updates</string>
+    <string name="vector_checking">Checking Vector dex2oat…</string>
+    <string name="vector_healthy">Vector dex2oat is healthy (HEALTHY)</string>
+    <string name="vector_contaminated">Vector dex2oat is contaminated. Do not update APKs, compile, or reload. Fully reboot the device.</string>
+    <string name="vector_restarted">System restarted (RESTARTED). Reload is blocked until verification succeeds.</string>
+    <string name="vector_no_root">Root access not granted. Direct FD inspection unavailable (normal boot).</string>
+    <string name="vector_unknown">Cannot verify Vector dex2oat (UNKNOWN). Check root access. Reload is blocked.</string>
 </resources>

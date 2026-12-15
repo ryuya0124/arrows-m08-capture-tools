@@ -11,6 +11,6 @@ class CaptureToolsApp : Application() {
     override fun onCreate() {
         super.onCreate()
         DynamicColors.applyToActivitiesIfAvailable(this)
-        VectorServiceHolder.initialize()
+        VectorDiagnostics.submit { VectorServiceHolder.initialize() }
     }
 }

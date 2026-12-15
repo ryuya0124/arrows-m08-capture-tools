@@ -2,70 +2,76 @@ package net.ryuya_dev.arrowscapture.guard
 
 import java.io.File
 import java.util.Properties
+import java.util.UUID
 
 /** 起動直後の連続異常終了を検知し、次回起動からフックを停止する。 */
 object CrashGuard {
-    /** 連続失敗による自動セーフモード発動までの許容ストライク数 */
     const val MAX_STRIKES = 3
 
-    /** 保存されたクラッシュガード状態。 */
     data class State(
         val moduleVersion: Int = 0,
         val hostSignature: String = "",
         val strikes: Int = 0,
         val disabled: Boolean = false,
         val resetEpoch: Long = 0L,
+        val attemptId: String = "",
+        val status: String = "pending",
+        val pid: Int = 0,
+        val startedAt: Long = 0,
+        val counted: Boolean = false,
     )
 
-    /** [beginAttempt] の評価結果。 */
     data class BeginResult(val allowed: Boolean, val state: State)
+    data class LowMemoryExit(val pid: Int, val timestamp: Long)
 
-    /** 起動試行時の状態遷移を評価する。 バージョン・ホスト署名・リセットエポックのいずれかが変化していれば状態を初期化する。 */
     fun evaluateBegin(
         current: State,
         moduleVersion: Int,
         hostSignature: String,
         resetEpoch: Long = 0L,
+        previousAttempt: String? = null,
+        lowMemoryExit: LowMemoryExit? = null,
+        pid: Int = 0,
     ): BeginResult {
-        val versionChanged =
-            current.moduleVersion != moduleVersion || current.hostSignature != hostSignature
-        val epochReset = resetEpoch > 0L && current.resetEpoch != resetEpoch
-        val base =
-            if (versionChanged || epochReset) {
-                State(
-                    moduleVersion = moduleVersion,
-                    hostSignature = hostSignature,
-                    resetEpoch = resetEpoch,
-                )
-            } else {
-                current
-            }
-
-        if (base.disabled || base.strikes >= MAX_STRIKES) {
-            return BeginResult(allowed = false, state = base.copy(disabled = true))
+        val changed = current.moduleVersion != moduleVersion || current.hostSignature != hostSignature ||
+            (resetEpoch > 0L && current.resetEpoch != resetEpoch)
+        val base = if (changed) State(moduleVersion, hostSignature, resetEpoch = resetEpoch) else current
+        val reload = base.attemptId.isNotEmpty() && previousAttempt == base.attemptId &&
+            base.pid == pid && base.status != "blocked"
+        val killed = !reload && base.counted && base.status == "pending" &&
+            lowMemoryExit != null && base.pid > 0 && base.pid == lowMemoryExit.pid &&
+            lowMemoryExit.timestamp >= base.startedAt
+        val strikes = (base.strikes - if (killed) 1 else 0).coerceAtLeast(0)
+        if (!reload && ((!killed && base.disabled) || strikes >= MAX_STRIKES)) {
+            return BeginResult(false, base.copy(disabled = true, status = "blocked", counted = false))
         }
-
-        val nextStrikes = base.strikes + 1
-        val nextState =
+        val next = strikes + if (reload) 0 else 1
+        return BeginResult(
+            true,
             base.copy(
-                moduleVersion = moduleVersion,
-                hostSignature = hostSignature,
-                strikes = nextStrikes,
-                disabled = nextStrikes >= MAX_STRIKES,
-                resetEpoch = if (resetEpoch > 0L) resetEpoch else base.resetEpoch,
-            )
-        return BeginResult(allowed = true, state = nextState)
+                strikes = next,
+                disabled = next >= MAX_STRIKES,
+                attemptId = UUID.randomUUID().toString(),
+                status = "pending",
+                pid = pid,
+                startedAt = System.currentTimeMillis(),
+                counted = !reload || base.counted,
+            ),
+        )
     }
 
-    /** 安定稼働確認後の正常状態を生成する。 */
-    fun evaluateHealthy(moduleVersion: Int, hostSignature: String, resetEpoch: Long = 0L): State =
-        State(
-            moduleVersion = moduleVersion,
-            hostSignature = hostSignature,
-            strikes = 0,
-            disabled = false,
-            resetEpoch = resetEpoch,
-        )
+    private fun Properties.state() = State(
+        getProperty("moduleVersion")?.toIntOrNull() ?: 0,
+        getProperty("hostSignature", ""),
+        getProperty("strikes")?.toIntOrNull() ?: 0,
+        getProperty("disabled").toBoolean(),
+        getProperty("resetEpoch")?.toLongOrNull() ?: 0L,
+        getProperty("attemptId", ""),
+        getProperty("status", "pending"),
+        getProperty("pid")?.toIntOrNull() ?: 0,
+        getProperty("startedAt")?.toLongOrNull() ?: 0,
+        getProperty("counted").toBoolean(),
+    )
 
     private fun Properties.save(state: State) {
         setProperty("moduleVersion", state.moduleVersion.toString())
@@ -73,37 +79,37 @@ object CrashGuard {
         setProperty("strikes", state.strikes.toString())
         setProperty("disabled", state.disabled.toString())
         setProperty("resetEpoch", state.resetEpoch.toString())
+        setProperty("attemptId", state.attemptId)
+        setProperty("status", state.status)
+        setProperty("pid", state.pid.toString())
+        setProperty("startedAt", state.startedAt.toString())
+        setProperty("counted", state.counted.toString())
     }
 
-    @Synchronized
-    fun beginAttempt(file: File, signature: String, version: Int, epoch: Long): BeginResult =
+    fun beginAttempt(
+        file: File, signature: String, version: Int, epoch: Long,
+        previousAttempt: String? = null, lowMemoryExit: LowMemoryExit? = null, pid: Int = 0,
+    ): BeginResult =
         HostFiles.update(file) { data ->
-            val current =
-                State(
-                    data.getProperty("moduleVersion")?.toIntOrNull() ?: 0,
-                    data.getProperty("hostSignature", ""),
-                    data.getProperty("strikes")?.toIntOrNull() ?: 0,
-                    data.getProperty("disabled").toBoolean(),
-                    data.getProperty("resetEpoch")?.toLongOrNull() ?: 0L,
-                )
-            evaluateBegin(current, version, signature, epoch).also { data.save(it.state) }
+            evaluateBegin(data.state(), version, signature, epoch, previousAttempt, lowMemoryExit, pid)
+                .also { data.save(it.state) }
         }
 
-    @Synchronized
-    fun markHealthy(file: File, attempt: State) {
+    fun markHealthy(file: File, attempt: State) = finish(file, attempt, true)
+
+    /** 解決失敗は今回の仮加算だけを戻し、過去の異常終了は消さない。 */
+    fun markFailed(file: File, attempt: State) = finish(file, attempt, false)
+
+    private fun finish(file: File, attempt: State, healthy: Boolean): Boolean =
         HostFiles.update(file) { data ->
-            if (
-                data.getProperty("hostSignature") == attempt.hostSignature &&
-                    data.getProperty("moduleVersion") == attempt.moduleVersion.toString() &&
-                    data.getProperty("resetEpoch") == attempt.resetEpoch.toString()
-            )
-                data.save(
-                    evaluateHealthy(
-                        attempt.moduleVersion,
-                        attempt.hostSignature,
-                        attempt.resetEpoch,
-                    )
-                )
+            val current = data.state()
+            if (attempt.attemptId.isEmpty() || current != attempt || current.status != "pending")
+                return@update false
+            val strikes = if (healthy) 0 else (current.strikes - if (current.counted) 1 else 0)
+            data.save(current.copy(
+                strikes = strikes.coerceAtLeast(0), disabled = false, counted = false,
+                status = if (healthy) "healthy" else "failed",
+            ))
+            true
         }
-    }
 }

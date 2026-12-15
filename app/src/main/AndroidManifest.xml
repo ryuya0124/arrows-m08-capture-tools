@@ -29,15 +29,6 @@
             </intent-filter>
         </activity>
 
-        <!-- モジュール APK 更新直後に自動ホットリロードを補完実行するためのレシーバー -->
-        <receiver
-            android:name=".ui.PackageReplacedReceiver"
-            android:exported="false">
-            <intent-filter>
-                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
-            </intent-filter>
-        </receiver>
-
         <!-- 対象プロセスからのクラッシュガード状態報告を受け取る専用プロバイダ（呼び出し元 UID 検証あり） -->
         <provider
             android:name=".guard.GuardStatusProvider"

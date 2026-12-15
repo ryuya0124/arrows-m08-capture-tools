@@ -1,7 +1,11 @@
 package net.ryuya_dev.arrowscapture.hook
 
+import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.content.SharedPreferences
 import android.os.Bundle
+import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.HotReloadedParam
@@ -12,11 +16,18 @@ import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import net.ryuya_dev.arrowscapture.BuildConfig
+import net.ryuya_dev.arrowscapture.Option
 import net.ryuya_dev.arrowscapture.Settings
 import net.ryuya_dev.arrowscapture.dex.DexFeatureCache
 import net.ryuya_dev.arrowscapture.guard.CrashGuard
+import net.ryuya_dev.arrowscapture.guard.GuardReport
 import net.ryuya_dev.arrowscapture.guard.GuardStatusProvider
 import net.ryuya_dev.arrowscapture.guard.HostFiles
+import net.ryuya_dev.arrowscapture.guard.RuntimeHealthGuard
+import net.ryuya_dev.arrowscapture.guard.ServerGeneration
+import net.ryuya_dev.arrowscapture.guard.VectorInspection
+import net.ryuya_dev.arrowscapture.guard.VectorSafetyGate
+import net.ryuya_dev.arrowscapture.guard.VectorSafetyState
 
 /** Vector の各ホストで独立して初期化し、録画中の世代交代を避ける。 */
 class ArrowsCaptureModule : XposedModule() {
@@ -32,13 +43,22 @@ class ArrowsCaptureModule : XposedModule() {
 
     private var process = ""
     private var host: Host? = null
-    private var runtime: HostRuntime? = null
+    private val health = RuntimeHealthGuard()
+    private val safety = VectorSafetyGate()
+    @Volatile private var channel: HostChannel? = null
+    private var settings: Bundle? = null
+    private val monitor = executor("ArrowsCapture-Health")
+    private var prefs: SharedPreferences? = null
+    private var previousAttempt: String? = null
+    private var lastState = CrashGuard.State()
+    private var lastSource = ""
+    @Volatile private var runtime: HostRuntime? = null
     private var hooks: HostHooks? = null
     private var bridge: TargetBridge? = null
     private var blocked = false
     private var healthy = false
     private var busy = false
-    private var retired = false
+    @Volatile private var retired = false
     private var reportGeneration = 0L
     private val worker = executor("ArrowsCapture-Init")
     // 報告先の応答が遅れてもブリッジの登録と正常稼働の判定を進める。
@@ -56,16 +76,92 @@ class ArrowsCaptureModule : XposedModule() {
 
     private val listener =
         SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-            synchronized(this) {
-                if (!retired) {
-                    if (key == Settings.RESET && blocked && !busy) {
-                        host?.let { initialize(it) }
-                    } else if (key != Settings.RESET) {
-                        runCatching { hooks?.settingsChanged() }.onFailure(::warn)
+            enqueue {
+                val target = host ?: return@enqueue
+                val data = checkNotNull(prefs).snapshot()
+                applySettings(target, data, key == VectorSafetyGate.KEY)
+                channel?.update(data)
+            }
+        }
+
+    private fun startChannel(target: Host) {
+        retry(worker, 0, { channel == null }) {
+            val context = checkNotNull(currentContext())
+            if (!target.system && prefs == null) {
+                prefs = getRemotePreferences(Settings.PREFS_GROUP).also {
+                    it.registerOnSharedPreferenceChangeListener(listener)
+                }
+            }
+            val link = HostChannel(context, target.system) { data ->
+                enqueue {
+                    if (target.system) {
+                        applySettings(target, checkNotNull(data), settings != null)
+                    } else if (data == null) {
+                        channel?.update(checkNotNull(prefs).snapshot())
+                    } else {
+                        val report = GuardReport.fromBundle(data) ?: return@enqueue
+                        if (report.host != Settings.SYSTEM) return@enqueue
+                        retry(reports, 0, { !health.tripped && !health.pressure }) { publish(report) }
                     }
                 }
             }
+            link.register()
+            channel = link
+            if (target.system) {
+                // 起動順序が逆でも、どちらかの登録時に必ず最新設定を要求する。
+                retry(worker, 0, { settings == null }) { link.request() }
+            } else {
+                retry(worker, 0, { settings == null }) {
+                    val data = checkNotNull(prefs).snapshot()
+                    runCatching { link.update(data) }.onFailure(::warn)
+                    applySettings(target, data, false)
+                }
+            }
         }
+    }
+
+    private fun applySettings(target: Host, data: Bundle, live: Boolean) {
+        val previous = settings
+        settings = data
+        val server = ServerGeneration.current()
+        val encoded = data.getString(VectorSafetyGate.KEY)
+        if (encoded != null && encoded != previous?.getString(VectorSafetyGate.KEY)) {
+            val inspection = VectorInspection.decode(encoded)
+            if (live) {
+                safety.observe(server, inspection)
+            } else {
+                safety.restore(inspection, VectorInspection.kernelBootId, SystemClock.elapsedRealtime())
+                safety.observe(server)
+            }
+        }
+        if (safety.result.state == VectorSafetyState.CONTAMINATED) return
+        val reset = previous?.getLong(Settings.RESET) != data.getLong(Settings.RESET)
+        if (previous == null || (busy && runtime == null && permitsWork()) ||
+            (reset && blocked && permitsWork())) {
+            if (!health.tripped) initialize(target)
+        } else if (Option.entries.any {
+                previous.getBoolean(it.key) != data.getBoolean(it.key)
+            }) {
+            runtime?.runIfCurrent(cleanup = true) {
+                runtime?.updateOptions(data)
+                if (!health.tripped) hooks?.settingsChanged()
+            }
+        }
+        if (target.system && previous != null && lastSource.isNotEmpty())
+            reportLater(target, lastState, lastSource)
+    }
+
+    private fun permitsWork(): Boolean {
+        safety.observe(ServerGeneration.current())
+        return safety.permitsHostWork(health, SystemClock.elapsedRealtime())
+    }
+
+    @Synchronized
+    private fun enqueue(action: () -> Unit) {
+        if (!retired) worker.execute {
+            if (!retired) runCatching(action).onFailure(::warn)
+        }
+    }
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         process = param.processName
@@ -101,110 +197,132 @@ class ArrowsCaptureModule : XposedModule() {
     private fun start(target: Host) {
         if (host != null) return
         host = target
-        initialize(target)
+        busy = true
+        monitor.execute { observe(target, first = true) }
     }
+
+    private fun observe(target: Host, first: Boolean = false) {
+        if (retired) return
+        safety.observe(ServerGeneration.current())
+        val stopped = health.tripped
+        val paused = stopped || health.pressure
+        runCatching {
+            health.observe(RuntimeHealthGuard.sample(), SystemClock.elapsedRealtime())
+        }.onFailure {
+            if (it is OutOfMemoryError || RuntimeHealthGuard.isExhausted(it)) health.emergencyStop()
+            else warn(it)
+        }
+        val justStopped = !stopped && health.tripped
+        val recovered = stopped && !health.tripped
+        val pause = health.tripped || health.pressure
+        synchronized(this) {
+            if (retired) return
+            if (pause && !paused) {
+                reportGeneration++
+                reports.queue.clear()
+            }
+            monitor.schedule({ observe(target) }, health.intervalSeconds, TimeUnit.SECONDS)
+        }
+        // 初期化スレッドが外部サービスの返答を待っていても、停止処理を先に予約する。
+        runCatching {
+            runtime?.runIfCurrent(cleanup = true) {
+                if (justStopped) hooks?.suspendHooks() else hooks?.maintain()
+            }
+        }.onFailure(::warn)
+        if (!first && !justStopped && !recovered && !(paused && !pause)) return
+        enqueue {
+            if (justStopped) {
+                bridge?.close()
+                bridge = null
+            }
+            if (first) startChannel(target)
+            if (recovered && settings != null) {
+                if (busy || blocked) {
+                    if (!health.tripped) initialize(target)
+                    return@enqueue
+                }
+                runtime?.runIfCurrent {
+                    runtime?.updateOptions(checkNotNull(settings))
+                    hooks?.settingsChanged()
+                    if (target.system) runtime?.let(::ensureBridgeRegistered)
+                }
+            }
+            if (paused && !pause && lastSource.isNotEmpty()) reportLater(target, lastState, lastSource)
+        }
+    }
+
+    private fun lastLowMemoryExit(): CrashGuard.LowMemoryExit? = runCatching {
+        val manager = currentContext()?.getSystemService(ActivityManager::class.java)
+        val exit = manager?.getHistoricalProcessExitReasons(Settings.SYSTEM_UI, 0, 16)
+            ?.firstOrNull { it.processName == Settings.SYSTEM_UI } ?: return@runCatching null
+        if (exit.reason == ApplicationExitInfo.REASON_LOW_MEMORY)
+            CrashGuard.LowMemoryExit(exit.pid, exit.timestamp) else null
+    }.getOrNull()
 
     private fun initialize(target: Host) {
-        busy = true
-        blocked = false
-        healthy = false
-        reportGeneration++
-        runCatching {
-                runCatching { runtime?.prefs?.unregisterOnSharedPreferenceChangeListener(listener) }
-                runtime = null
-                val prefs = getRemotePreferences(Settings.PREFS_GROUP)
-                val rt = HostRuntime(this, prefs)
+        synchronized(this) {
+            if (retired || safety.result.state == VectorSafetyState.CONTAMINATED) return
+            busy = true
+            blocked = false
+            healthy = false
+            reportGeneration++
+        }
+        try {
+            val preferences = checkNotNull(settings)
+            val files = HostFiles(target.id, target.data)
+            val cache = DexFeatureCache(moduleApplicationInfo, files.cache, target.apk, target.splits)
+            val attempt = CrashGuard.beginAttempt(
+                files.guard, cache.signature, BuildConfig.VERSION_CODE,
+                preferences.getLong(Settings.RESET, 0), previousAttempt,
+                if (target.system) null else lastLowMemoryExit(), Process.myPid(),
+            )
+            previousAttempt = attempt.state.attemptId
+            blocked = !attempt.allowed
+            if (blocked) {
+                reportLater(target, attempt.state, "blocked")
+                return
+            }
+            val hit = cache.read(target.system)
+            val bindings = hit ?: if (!permitsWork()) emptyMap() else
+                runCatching { cache.resolveFeaturesBatch(target.system, ::permitsWork) }
+                    .onFailure(::warn).getOrDefault(emptyMap())
+            val candidates = if (bindings.isEmpty()) listOf(emptyMap()) else listOf(bindings, emptyMap())
+            for (candidate in candidates) {
+                val rt = HostRuntime(this, health, ::permitsWork)
+                val feature = runCatching {
+                    rt.updateOptions(preferences)
+                    val instance = if (target.system) RecordingHooks(rt) else AudioHooks(rt)
+                    instance.install(Access(target.loader, candidate))
+                    instance
+                }.onFailure {
+                    rt.rollback()
+                    if (candidate.isNotEmpty()) cache.rejectBindings()
+                    warn(it)
+                }.getOrNull() ?: continue
+                hooks = feature
                 runtime = rt
-                prefs.registerOnSharedPreferenceChangeListener(listener)
-                val files = HostFiles(target.id, target.data)
-                val cache =
-                    DexFeatureCache(moduleApplicationInfo, files.cache, target.apk, target.splits)
-                val attempt =
-                    CrashGuard.beginAttempt(
-                        files.guard,
-                        cache.signature,
-                        BuildConfig.VERSION_CODE,
-                        prefs.getLong(Settings.RESET, 0),
-                    )
-                blocked = !attempt.allowed
-                if (blocked) {
-                    busy = false
-                    reportLater(target, attempt.state, "blocked")
-                    return
-                }
-                val hit = cache.read(target.system)
-                if (hit != null) {
-                    install(target, rt, hit, "cache", files, attempt.state)
-                } else {
-                    worker.execute {
-                        val bindings =
-                            runCatching { cache.resolveFeaturesBatch(target.system) }
-                                .onFailure(::warn)
-                                .getOrDefault(emptyMap())
-                        install(target, rt, bindings, "scan", files, attempt.state)
-                    }
-                }
-            }
-            .onFailure {
-                busy = false
-                warn(it)
-                reportLater(target, CrashGuard.State(), "failed")
-            }
-    }
-
-    @Synchronized
-    private fun install(
-        target: Host,
-        rt: HostRuntime,
-        bindings: Map<String, String>,
-        source: String,
-        files: HostFiles,
-        attempt: CrashGuard.State,
-    ) {
-        if (retired) {
-            busy = false
-            return
-        }
-        var result = "failed"
-        val candidates =
-            if (bindings.isEmpty()) listOf(emptyMap()) else listOf(bindings, emptyMap())
-        for (candidate in candidates) {
-            val installed =
-                runCatching {
-                        val feature = if (target.system) RecordingHooks(rt) else AudioHooks(rt)
-                        feature.install(Access(target.loader, candidate))
-                        hooks = feature
-                        rt.ready = true
-                    }
-                    .onFailure {
-                        rt.rollback()
-                        if (source == "cache" && candidate.isNotEmpty()) {
-                            runCatching { check(files.cache.delete() || !files.cache.exists()) }
-                                .onFailure(::warn)
+                rt.activate()
+                val source = if (candidate.isEmpty()) "reflection" else if (hit == null) "scan" else "cache"
+                reportLater(target, attempt.state, source)
+                if (target.system) ensureBridgeRegistered(rt)
+                retry(worker, 15, { runtime === rt && rt.ready && !healthy }) {
+                    rt.runIfCurrent(cleanup = true) {
+                        if (CrashGuard.markHealthy(files.guard, attempt.state)) {
+                            healthy = true
+                            reportLater(target, attempt.state, source)
                         }
-                        warn(it)
-                    }
-            if (installed.isSuccess) {
-                result = if (candidate.isEmpty()) "reflection" else source
-                break
-            }
-        }
-        busy = false
-        reportLater(target, attempt, result)
-        if (rt.ready) {
-            if (target.system) ensureBridgeRegistered(rt)
-            retry(worker, 15, { runtime === rt && rt.ready && !healthy }) {
-                synchronized(this) {
-                    if (!retired && runtime === rt) {
-                        CrashGuard.markHealthy(files.guard, attempt)
-                        healthy = true
-                        reportLater(target, attempt, result)
                     }
                 }
+                return
             }
-        } else {
-            // 解決失敗自体はホストのクラッシュとして数えない。
-            runCatching { CrashGuard.markHealthy(files.guard, attempt) }.onFailure(::warn)
+            CrashGuard.markFailed(files.guard, attempt.state)
+            val remaining = attempt.state.strikes - if (attempt.state.counted) 1 else 0
+            reportLater(target, attempt.state.copy(strikes = remaining), "failed")
+        } catch (error: Throwable) {
+            warn(error)
+            reportLater(target, CrashGuard.State(), "failed")
+        } finally {
+            synchronized(this) { busy = false }
         }
     }
 
@@ -242,9 +360,9 @@ class ArrowsCaptureModule : XposedModule() {
     }
 
     private fun ensureBridgeRegistered(rt: HostRuntime) {
-        fun needed() = bridge == null && runtime === rt && rt.ready
+        fun needed() = bridge == null && runtime === rt && rt.available()
         retry(worker, 0, ::needed) {
-            val registered = TargetBridge(checkNotNull(currentContext()), rt)
+            val registered = TargetBridge(checkNotNull(currentContext()), rt, hooks as RecordingHooks)
             registered.register()
             val keep = synchronized(this) {
                 if (retired || !needed()) false
@@ -259,34 +377,40 @@ class ArrowsCaptureModule : XposedModule() {
 
     @Synchronized
     private fun reportLater(target: Host, state: CrashGuard.State, source: String) {
+        lastState = state
+        lastSource = source
         val generation = ++reportGeneration
-        val data =
-            Bundle().apply {
-                putString("host", target.id)
-                putBoolean("blocked", blocked)
-                putInt("strikes", if (healthy || source == "failed") 0 else state.strikes)
-                putLong("epoch", state.resetEpoch)
-                putString("source", source)
-                putInt("version", BuildConfig.VERSION_CODE)
-            }
-        retry(reports, 2, { generation == reportGeneration }) {
-            val context = checkNotNull(currentContext())
-            checkNotNull(
-                context.contentResolver.call(
-                    GuardStatusProvider.uri(),
-                    GuardStatusProvider.REPORT,
-                    null,
-                    data,
-                )
-            )
+        fun current() = generation == reportGeneration && !health.tripped && !health.pressure
+        if (retired || !current()) return
+        val data = GuardReport(
+            target.id, Process.myPid(), BuildConfig.VERSION_CODE, blocked,
+            if (healthy) 0 else state.strikes, source, state.resetEpoch,
+        )
+        retry(reports, 0, ::current) {
+            if (target.system) checkNotNull(channel).report(data) else publish(data)
+        }
+    }
+
+    private fun publish(data: GuardReport) {
+        if (host?.system != false || retired || health.tripped || health.pressure) return
+        val context = checkNotNull(currentContext())
+        checkNotNull(context.contentResolver.acquireUnstableContentProviderClient(
+            GuardStatusProvider.uri()
+        )).use { client ->
+            if (!retired) checkNotNull(client.call(GuardStatusProvider.REPORT, null, data.toBundle()))
         }
     }
 
     override fun onHotReloading(param: HotReloadingParam): Boolean {
+        // 停止中は要求の付加情報にも触れず、既存のフックをそのまま残す。
+        if (health.tripped || health.pressure ||
+            safety.result.state == VectorSafetyState.CONTAMINATED) return false
+        if (!safety.onHotReloading(ServerGeneration.current(), health, SystemClock.elapsedRealtime(),
+                param.extras?.getString(VectorSafetyGate.KEY))) return false
         val oldBridge: TargetBridge?
         synchronized(this) {
             val current = host ?: return false
-            if (retired || busy || hooks?.idleForHotReload() == false) return false
+            if (retired || busy || !permitsWork()) return false
             param.setSavedInstanceState(
                 arrayListOf(
                     current.system,
@@ -294,26 +418,35 @@ class ArrowsCaptureModule : XposedModule() {
                     current.apk,
                     current.data,
                     ArrayList(current.splits),
+                    previousAttempt.orEmpty(),
                 )
             )
+            if (runtime?.retireIfIdle { hooks?.idleForHotReload() != false } == false) return false
             retired = true
-            runtime?.ready = false
+            monitor.shutdown()
             oldBridge = bridge
             bridge = null
+            worker.execute {
+                runCatching { channel?.close() }.onFailure(::warn)
+                runCatching { prefs?.unregisterOnSharedPreferenceChangeListener(listener) }
+                    .onFailure(::warn)
+                oldBridge?.close()
+            }
             worker.shutdown()
             reports.shutdown()
         }
-        runCatching { runtime?.prefs?.unregisterOnSharedPreferenceChangeListener(listener) }
-            .onFailure(::warn)
         runCatching { hooks?.dispose() }.onFailure(::warn)
-        oldBridge?.close()
+        clearAccessCaches()
         return true
     }
 
     override fun onHotReloaded(param: HotReloadedParam) {
-        param.oldHookHandles.forEach { runCatching { it.unhook() } }
+        param.oldHookHandles.forEach { runCatching { it.unhook() }.onFailure(::warn) }
         val saved = param.savedInstanceState as? List<*> ?: return
         if (saved.size < 5) return
+        previousAttempt = saved.getOrNull(5) as? String
+        safety.onHotReloading(ServerGeneration.current(), health, SystemClock.elapsedRealtime(),
+            param.extras?.getString(VectorSafetyGate.KEY))
         val splits = saved[4] as? List<*> ?: return
         start(
             Host(

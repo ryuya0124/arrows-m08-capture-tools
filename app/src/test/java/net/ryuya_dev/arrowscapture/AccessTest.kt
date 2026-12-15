@@ -4,6 +4,9 @@ import net.ryuya_dev.arrowscapture.hook.Access
 import net.ryuya_dev.arrowscapture.hook.call
 import net.ryuya_dev.arrowscapture.hook.read
 import net.ryuya_dev.arrowscapture.hook.replaceOptionalCollection
+import net.ryuya_dev.arrowscapture.hook.optional
+import net.ryuya_dev.arrowscapture.hook.cachedFieldCount
+import net.ryuya_dev.arrowscapture.hook.clearAccessCaches
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -63,5 +66,18 @@ class AccessTest {
         assertEquals(listOf("next"), child.mutableMirrors)
         assertEquals(setOf("next"), child.extra)
         assertEquals("text", child.other)
+    }
+
+    @Test
+    fun optionalMissesAreCachedBoundedAndCleared() {
+        clearAccessCaches()
+        val child = Child()
+        repeat(3) { assertNull(child.optional("missing")) }
+        assertEquals(1, cachedFieldCount())
+        assertThrows(NoSuchFieldException::class.java) { child.read("missing") }
+        repeat(600) { assertNull(child.optional("missing$it")) }
+        assertTrue(cachedFieldCount() in 1..256)
+        clearAccessCaches()
+        assertEquals(0, cachedFieldCount())
     }
 }

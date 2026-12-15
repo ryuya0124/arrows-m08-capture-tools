@@ -6,11 +6,13 @@ class AudioSelection(private val clock: () -> Long) {
 
     private data class Choice(val only: Boolean, val expires: Long)
 
-    private val choices = mutableMapOf<Target, Choice>()
+    private val choices = linkedMapOf<Target, Choice>()
 
     @Synchronized
     fun remember(target: Target, only: Boolean) {
         prune()
+        choices.remove(target)
+        if (choices.size >= MAX_CHOICES) choices.remove(choices.keys.first())
         choices[target] = Choice(only, clock() + TTL)
     }
 
@@ -28,9 +30,16 @@ class AudioSelection(private val clock: () -> Long) {
         return choices.isEmpty()
     }
 
+    @Synchronized
+    fun delayUntilExpiry(): Long? {
+        prune()
+        return choices.values.firstOrNull()?.let { (it.expires - clock()).coerceAtLeast(0) }
+    }
+
     @Synchronized fun clear() = choices.clear()
 
     companion object {
+        const val MAX_CHOICES = 64
         const val TTL = 60_000L
 
         fun playback(source: String?) = source == "INTERNAL" || source == "MIC_AND_INTERNAL"

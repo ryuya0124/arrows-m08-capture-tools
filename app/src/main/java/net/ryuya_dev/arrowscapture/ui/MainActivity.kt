@@ -23,6 +23,8 @@ import net.ryuya_dev.arrowscapture.Option
 import net.ryuya_dev.arrowscapture.R
 import net.ryuya_dev.arrowscapture.Settings
 import net.ryuya_dev.arrowscapture.guard.GuardStatusProvider
+import net.ryuya_dev.arrowscapture.guard.VectorInspection
+import net.ryuya_dev.arrowscapture.guard.VectorSafetyState
 
 class MainActivity : AppCompatActivity() {
     private lateinit var list: LinearLayout
@@ -31,16 +33,30 @@ class MainActivity : AppCompatActivity() {
     private lateinit var diagnostics: TextView
     private lateinit var reset: MaterialButton
     private val switches = mutableMapOf<Option, Pair<LinearLayout, MaterialSwitch>>()
-    private var prefs: SharedPreferences? = null
+    private lateinit var vector: TextView
+    private lateinit var inspect: MaterialButton
+    private lateinit var reload: MaterialButton
+    private var inspection = VectorInspection.unknown
+    private var pending: DiagnosticAction? = null
+    private val checking get() = pending != null
+    private var settingsAvailable = false
+    private var started = false
+    private var revision = 0
+    private var inspectedService: XposedService? = null
     private var binding = false
     private val reports by lazy { GuardStatusProvider.store(this) }
-    private val listener = VectorServiceHolder.Listener(::render)
+    private val listener = VectorServiceHolder.Listener { service ->
+        if (service !== inspectedService || !checking && inspection == VectorInspection.unknown) {
+            inspectedService = service
+            diagnose()
+        } else refresh.run()
+    }
     private val changed =
         SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
             list.removeCallbacks(refresh)
             list.postDelayed(refresh, 100)
         }
-    private val refresh = Runnable { render(VectorServiceHolder.getService()) }
+    private val refresh = Runnable { refreshSettings() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -70,20 +86,15 @@ class MainActivity : AppCompatActivity() {
         card {
             connection = label(R.string.disconnected, 18)
             targets = label()
-            button(R.string.refresh) {
-                VectorServiceHolder.triggerAutoHotReloadIfStale(force = true)
-                refresh.run()
-            }
+            inspect = button(R.string.refresh) { diagnose(DiagnosticAction.REFRESH) }
         }
         card {
             label(R.string.health, 18)
+            vector = label()
             diagnostics = label()
-            reset =
-                button(R.string.reset) {
-                    if (save { putLong(Settings.RESET, System.currentTimeMillis()) }) {
-                        Snackbar.make(list, R.string.reset_sent, Snackbar.LENGTH_LONG).show()
-                    }
-                }
+            reload = button(R.string.reload) { diagnose(DiagnosticAction.RELOAD) }
+            reset = button(R.string.reset) { diagnose(DiagnosticAction.RESET) }
+            controls()
         }
         card { toggle(Option.ENABLED, R.string.enabled, R.string.enabled_hint) }
         section(R.string.video)
@@ -104,11 +115,18 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        started = true
         reports.registerOnSharedPreferenceChangeListener(changed)
         VectorServiceHolder.addListener(listener)
     }
 
     override fun onStop() {
+        started = false
+        revision++
+        pending = null
+        settingsAvailable = false
+        inspectedService = null
+        inspection = VectorInspection.unknown
         reports.unregisterOnSharedPreferenceChangeListener(changed)
         VectorServiceHolder.removeListener(listener)
         list.removeCallbacks(refresh)
@@ -175,8 +193,9 @@ class MainActivity : AppCompatActivity() {
                 setText(title)
                 textSize = 16f
                 minHeight = dp(48)
+                isEnabled = false
                 setOnCheckedChangeListener { _, checked ->
-                    if (!binding) save { putBoolean(option.key, checked) }
+                    if (!binding && isEnabled) save { putBoolean(option.key, checked) }
                 }
             }
         row.addView(switch, -1, -2)
@@ -185,24 +204,105 @@ class MainActivity : AppCompatActivity() {
         switches[option] = row to switch
     }
 
-    private fun save(change: SharedPreferences.Editor.() -> Unit): Boolean {
-        val saved =
-            runCatching { check(checkNotNull(prefs).edit().apply(change).commit()) }
-                .onFailure {
-                    Snackbar.make(list, R.string.save_failed, Snackbar.LENGTH_LONG).show()
-                }
-        refresh.run()
-        return saved.isSuccess
+    private fun controls() {
+        val healthy = inspection.state == VectorSafetyState.HEALTHY
+        val contaminated = inspection.state == VectorSafetyState.CONTAMINATED
+        val connected = VectorServiceHolder.getService() != null
+        fun enabled(action: DiagnosticAction) = SettingsUiPolicy.buttonEnabled(
+            action, pending, inspection.allowsActions && connected, settingsAvailable,
+        )
+        inspect.isEnabled = enabled(DiagnosticAction.REFRESH)
+        reload.isEnabled = enabled(DiagnosticAction.RELOAD)
+        reset.isEnabled = enabled(DiagnosticAction.RESET)
+        if (!settingsAvailable || contaminated) switches.values.forEach { it.second.isEnabled = false }
+        vector.setTextColor(
+            if (contaminated || inspection.state == VectorSafetyState.RESTARTED) android.graphics.Color.rgb(220, 35, 35)
+            else MaterialColors.getColor(vector, Material.attr.colorOnSurface)
+        )
+        vector.setText(when {
+            contaminated -> R.string.vector_contaminated
+            pending == DiagnosticAction.AUTOMATIC -> R.string.vector_checking
+            healthy -> R.string.vector_healthy
+            inspection.state == VectorSafetyState.NO_ROOT -> R.string.vector_no_root
+            inspection.state == VectorSafetyState.RESTARTED -> R.string.vector_restarted
+            else -> R.string.vector_unknown
+        })
     }
 
-    private fun render(service: XposedService?) {
-        if (isFinishing || isDestroyed) return
-        prefs = runCatching { service?.getRemotePreferences(Settings.PREFS_GROUP) }.getOrNull()
-        val running = runCatching { service?.runningTargets }.getOrNull().orEmpty()
+    private fun diagnose(action: DiagnosticAction = DiagnosticAction.AUTOMATIC) {
+        if (!started || checking && action != DiagnosticAction.AUTOMATIC) return
+        val service = VectorServiceHolder.getService()
+        if (action == DiagnosticAction.AUTOMATIC) settingsAvailable = false
+        else if (!SettingsUiPolicy.buttonEnabled(
+                action, null, inspection.allowsActions && service != null, settingsAvailable,
+            )) return
+        val ticket = ++revision
+        pending = action
+        controls()
+        val context = applicationContext
+        VectorDiagnostics.submit {
+            val result = runCatching {
+                VectorServiceHolder.inspectAndReload(context, action == DiagnosticAction.RELOAD)
+            }.getOrDefault(VectorInspection.unknown)
+            runOnUiThread {
+                if (!started || ticket != revision) return@runOnUiThread
+                inspection = result
+                if (action == DiagnosticAction.RESET && result.isFresh(android.os.SystemClock.elapsedRealtime()) &&
+                    service != null && service === VectorServiceHolder.getService()) {
+                    save(resetTicket = ticket) { putLong(Settings.RESET, System.currentTimeMillis()) }
+                } else {
+                    pending = null
+                    controls()
+                    refreshSettings()
+                }
+            }
+        }
+    }
+
+    private fun save(resetTicket: Int? = null, change: SharedPreferences.Editor.() -> Unit) {
+        if (inspection.state == VectorSafetyState.CONTAMINATED) return
+        val service = VectorServiceHolder.getService()
+        val resetGuard = resetTicket != null
+        VectorDiagnostics.submit {
+            val saved = runCatching {
+                check(VectorDiagnostics.canSave(resetGuard))
+                check(service != null && service === VectorServiceHolder.getService())
+                service.getRemotePreferences(Settings.PREFS_GROUP).edit().apply(change).commit()
+            }.getOrDefault(false)
+            runOnUiThread {
+                if (!started) return@runOnUiThread
+                if (resetGuard) {
+                    if (resetTicket != revision) return@runOnUiThread
+                    pending = null
+                    controls()
+                }
+                if (!saved || resetGuard) Snackbar.make(list,
+                    if (saved) R.string.reset_sent else R.string.save_failed, Snackbar.LENGTH_LONG
+                ).show()
+                refreshSettings()
+            }
+        }
+    }
+
+    private fun refreshSettings() {
+        if (!started || checking) return
+        val service = VectorServiceHolder.getService()
+        val ticket = ++revision
+        VectorDiagnostics.submit {
+            val values = runCatching { service?.getRemotePreferences(Settings.PREFS_GROUP)?.all }
+                .getOrNull()
+            val running = runCatching { service?.runningTargets?.toList() }.getOrNull().orEmpty()
+            runOnUiThread {
+                if (started && revision == ticket) render(service, running, values)
+            }
+        }
+    }
+
+    private fun render(service: XposedService?, running: List<HookedTarget>, values: Map<String, *>?) {
         val hosts =
             listOf(
                 Triple(
-                    "system",
+                    Settings.SYSTEM,
                     "system_server",
                     running.firstOrNull {
                         it.processName in Settings.scopePackages &&
@@ -218,7 +318,7 @@ class MainActivity : AppCompatActivity() {
         connection.setText(
             when {
                 service == null -> R.string.disconnected
-                prefs == null -> R.string.no_settings
+                values == null -> R.string.no_settings
                 else -> R.string.connected
             }
         )
@@ -240,25 +340,22 @@ class MainActivity : AppCompatActivity() {
                         ),
                     )
             }
+        val stored = reports.all
         diagnostics.text =
             hosts.joinToString("\n") { (host, name, target) ->
-                if (
-                    !SettingsUiPolicy.matchesReport(
-                        target?.pid,
-                        reports.getInt("$host.pid", -1),
-                        reports.getInt("$host.version", -1),
-                        BuildConfig.VERSION_CODE,
-                    )
-                ) return@joinToString getString(R.string.waiting, name)
+                val report = SettingsUiPolicy.currentReport(
+                    stored, host, target?.pid, BuildConfig.VERSION_CODE,
+                    target?.takeIf { it.state == HookedTarget.State.UP_TO_DATE }?.loadedVersionCode,
+                ) ?: return@joinToString getString(R.string.waiting, name)
                 val status =
                     when {
-                        reports.getBoolean("$host.blocked", false) -> R.string.blocked
-                        reports.getString("$host.source", "") == "failed" -> R.string.failed
-                        reports.getInt("$host.strikes", 0) > 0 -> R.string.checking
+                        report.blocked -> R.string.blocked
+                        report.source == "failed" -> R.string.failed
+                        report.strikes > 0 -> R.string.checking
                         else -> R.string.healthy
                     }
                 val source =
-                    when (reports.getString("$host.source", "")) {
+                    when (report.source) {
                         "cache" -> R.string.cache
                         "scan" -> R.string.scan
                         "reflection" -> R.string.fallback
@@ -268,21 +365,22 @@ class MainActivity : AppCompatActivity() {
                     R.string.diagnostic,
                     name,
                     getString(status),
-                    reports.getInt("$host.strikes", 0),
+                    report.strikes,
                     getString(source),
                 )
             }
-        reset.isEnabled = prefs != null
+        settingsAvailable = values != null
+        controls()
         binding = true
         try {
-            val values = runCatching { prefs?.all }.getOrNull()
             val enabled = values?.get(Option.ENABLED.key) as? Boolean ?: Option.ENABLED.initial
             val rotation = values?.get(Option.ROTATION.key) as? Boolean ?: Option.ROTATION.initial
             switches.forEach { (option, views) ->
                 val (row, switch) = views
                 switch.isChecked = values?.get(option.key) as? Boolean ?: option.initial
                 switch.isEnabled =
-                    values != null && SettingsUiPolicy.canToggle(option, enabled, rotation)
+                    values != null && inspection.state != VectorSafetyState.CONTAMINATED &&
+                        SettingsUiPolicy.canToggle(option, enabled, rotation)
                 row.alpha = if (switch.isEnabled) 1f else .45f
             }
         } finally {
