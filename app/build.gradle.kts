@@ -25,8 +25,8 @@ android {
         applicationId = "net.ryuya_dev.arrowscapture"
         minSdk = 35
         targetSdk = 36
-        versionCode = 2
-        versionName = "1.0.0-pre.1"
+        versionCode = 3
+        versionName = "1.0.0-pre.2"
 
         ndk {
             // M08 (MT6897) は 64bit arm64-v8a 専用のため不要 ABI を除外して APK を軽量化
@@ -45,6 +45,8 @@ android {
     signingConfigs {
         if (signingPropsFile.isFile) {
             create("release") {
+                enableV2Signing = true
+                enableV3Signing = true
                 storeFile = file(releaseSigningProps.getProperty("storeFile"))
                 storePassword = releaseSigningProps.getProperty("storePassword")
                 keyAlias = releaseSigningProps.getProperty("keyAlias")
