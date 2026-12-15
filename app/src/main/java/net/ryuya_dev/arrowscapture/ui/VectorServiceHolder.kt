@@ -47,6 +47,7 @@ object VectorServiceHolder {
                 override fun onServiceDied(service: XposedService) {
                     if (currentService === service) {
                         currentService = null
+                        attemptedAutoReloadKeys.clear()
                     }
                     notifyListeners(null)
                 }
@@ -72,7 +73,11 @@ object VectorServiceHolder {
      * 稼働中の対象プロセスが旧バージョン（STALE）であれば、自動でホットリロードを発動する。 `module.prop` の `autoHotReload=true` による Vector
      * デーモン側の自動実行に加えて、 更新直後やサービス再接続時にも取りこぼしなく無停止更新を補完する。
      */
-    fun triggerAutoHotReloadIfStale(service: XposedService? = currentService) {
+    fun triggerAutoHotReloadIfStale(
+        service: XposedService? = currentService,
+        force: Boolean = false,
+    ) {
+        if (force) attemptedAutoReloadKeys.clear()
         val activeService = service ?: return
         val targets = runCatching { activeService.runningTargets }.getOrNull() ?: return
         for (target in targets) {

@@ -39,9 +39,14 @@ class ArrowsCaptureModule : XposedModule() {
     private var healthy = false
     private var busy = false
     private var retired = false
-    private val worker =
+    private var reportGeneration = 0L
+    private val worker = executor("ArrowsCapture-Init")
+    // 報告先の応答が遅れてもブリッジの登録と正常稼働の判定を進める。
+    private val reports = executor("ArrowsCapture-Report")
+
+    private fun executor(name: String) =
         ScheduledThreadPoolExecutor(1) { task ->
-                Thread(task, "ArrowsCapture-Init").apply { isDaemon = true }
+                Thread(task, name).apply { isDaemon = true }
             }
             .apply {
                 setExecuteExistingDelayedTasksAfterShutdownPolicy(false)
@@ -101,8 +106,12 @@ class ArrowsCaptureModule : XposedModule() {
 
     private fun initialize(target: Host) {
         busy = true
+        blocked = false
         healthy = false
+        reportGeneration++
         runCatching {
+                runtime?.prefs?.unregisterOnSharedPreferenceChangeListener(listener)
+                runtime = null
                 val prefs = getRemotePreferences(Settings.PREFS_GROUP)
                 val rt = HostRuntime(this, prefs)
                 runtime = rt
@@ -123,7 +132,7 @@ class ArrowsCaptureModule : XposedModule() {
                     reportLater(target, attempt.state, "blocked")
                     return
                 }
-                val hit = cache.read()
+                val hit = cache.read(target.system)
                 if (hit != null) {
                     install(target, rt, hit, "cache", files, attempt.state)
                 } else {
@@ -152,7 +161,10 @@ class ArrowsCaptureModule : XposedModule() {
         files: HostFiles,
         attempt: CrashGuard.State,
     ) {
-        if (retired) return
+        if (retired) {
+            busy = false
+            return
+        }
         var result = "failed"
         val candidates =
             if (bindings.isEmpty()) listOf(emptyMap()) else listOf(bindings, emptyMap())
@@ -166,6 +178,10 @@ class ArrowsCaptureModule : XposedModule() {
                     }
                     .onFailure {
                         rt.rollback()
+                        if (source == "cache" && candidate.isNotEmpty()) {
+                            runCatching { check(files.cache.delete() || !files.cache.exists()) }
+                                .onFailure(::warn)
+                        }
                         warn(it)
                     }
             if (installed.isSuccess) {
@@ -176,50 +192,74 @@ class ArrowsCaptureModule : XposedModule() {
         busy = false
         reportLater(target, attempt, result)
         if (rt.ready) {
-            worker.schedule(
-                {
-                    synchronized(this) {
-                        if (!retired)
-                            runCatching {
-                                    CrashGuard.markHealthy(files.guard, attempt)
-                                    healthy = true
-                                    report(target, attempt, result)
-                                }
-                                .onFailure(::warn)
+            if (target.system) ensureBridgeRegistered(rt)
+            retry(worker, 15, { runtime === rt && rt.ready && !healthy }) {
+                synchronized(this) {
+                    if (!retired && runtime === rt) {
+                        CrashGuard.markHealthy(files.guard, attempt)
+                        healthy = true
+                        reportLater(target, attempt, result)
                     }
-                },
-                15,
-                TimeUnit.SECONDS,
-            )
+                }
+            }
         } else {
             // 解決失敗自体はホストのクラッシュとして数えない。
             runCatching { CrashGuard.markHealthy(files.guard, attempt) }.onFailure(::warn)
         }
     }
 
-    private fun reportLater(target: Host, state: CrashGuard.State, source: String, retry: Int = 0) {
-        worker.schedule(
-            {
-                synchronized(this) {
-                    if (!retired && blocked == (source == "blocked")) {
-                        runCatching { report(target, state, source) }
-                            .onFailure {
-                                if (retry < 8) reportLater(target, state, source, retry + 1)
-                                else warn(it)
+    /** 世代の照合と再予約だけをロック内で行い、外部サービスの応答はロック外で待つ。 */
+    private fun retry(
+        executor: ScheduledThreadPoolExecutor,
+        delay: Long,
+        current: () -> Boolean,
+        attempt: Int = 1,
+        action: () -> Unit,
+    ) {
+        synchronized(this) {
+            if (retired || !current()) return
+            executor.schedule(
+                {
+                    if (synchronized(this) { retired || !current() }) return@schedule
+                    runCatching(action).onFailure { error ->
+                        if (attempt >= 12) warn(error)
+                        else {
+                            val next = when (attempt) {
+                                1 -> 2L
+                                2 -> 5L
+                                3 -> 10L
+                                4 -> 15L
+                                else -> 30L
                             }
+                            retry(executor, next, current, attempt + 1, action)
+                        }
                     }
-                }
-            },
-            if (retry == 0) 2L else 5L,
-            TimeUnit.SECONDS,
-        )
+                },
+                delay,
+                TimeUnit.SECONDS,
+            )
+        }
     }
 
-    private fun report(target: Host, state: CrashGuard.State, source: String) {
-        val context = checkNotNull(currentContext())
-        if (target.system && bridge == null && runtime?.ready == true) {
-            bridge = TargetBridge(context, checkNotNull(runtime)).also { it.register() }
+    private fun ensureBridgeRegistered(rt: HostRuntime) {
+        fun needed() = bridge == null && runtime === rt && rt.ready
+        retry(worker, 0, ::needed) {
+            val registered = TargetBridge(checkNotNull(currentContext()), rt)
+            registered.register()
+            val keep = synchronized(this) {
+                if (retired || !needed()) false
+                else {
+                    bridge = registered
+                    true
+                }
+            }
+            if (!keep) registered.close()
         }
+    }
+
+    @Synchronized
+    private fun reportLater(target: Host, state: CrashGuard.State, source: String) {
+        val generation = ++reportGeneration
         val data =
             Bundle().apply {
                 putString("host", target.id)
@@ -227,50 +267,61 @@ class ArrowsCaptureModule : XposedModule() {
                 putInt("strikes", if (healthy || source == "failed") 0 else state.strikes)
                 putLong("epoch", state.resetEpoch)
                 putString("source", source)
+                putInt("version", BuildConfig.VERSION_CODE)
             }
-        checkNotNull(
-            context.contentResolver.call(
-                GuardStatusProvider.uri(),
-                GuardStatusProvider.REPORT,
-                null,
-                data,
+        retry(reports, 2, { generation == reportGeneration }) {
+            val context = checkNotNull(currentContext())
+            checkNotNull(
+                context.contentResolver.call(
+                    GuardStatusProvider.uri(),
+                    GuardStatusProvider.REPORT,
+                    null,
+                    data,
+                )
             )
-        )
+        }
     }
 
-    @Synchronized
     override fun onHotReloading(param: HotReloadingParam): Boolean {
-        val current = host ?: return false
-        if (busy || hooks?.idleForHotReload() == false) return false
-        param.setSavedInstanceState(
-            arrayListOf(
-                current.system,
-                current.loader,
-                current.apk,
-                current.data,
-                ArrayList(current.splits),
+        val oldBridge: TargetBridge?
+        synchronized(this) {
+            val current = host ?: return false
+            if (retired || busy || hooks?.idleForHotReload() == false) return false
+            param.setSavedInstanceState(
+                arrayListOf(
+                    current.system,
+                    current.loader,
+                    current.apk,
+                    current.data,
+                    ArrayList(current.splits),
+                )
             )
-        )
-        retired = true
-        runtime?.let {
-            it.ready = false
-            runCatching { it.prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+            retired = true
+            runtime?.ready = false
+            oldBridge = bridge
+            bridge = null
+            worker.shutdown()
+            reports.shutdown()
         }
-        bridge?.close()
-        worker.shutdown()
+        runCatching { runtime?.prefs?.unregisterOnSharedPreferenceChangeListener(listener) }
+            .onFailure(::warn)
+        runCatching { hooks?.dispose() }.onFailure(::warn)
+        oldBridge?.close()
         return true
     }
 
     override fun onHotReloaded(param: HotReloadedParam) {
         param.oldHookHandles.forEach { runCatching { it.unhook() } }
         val saved = param.savedInstanceState as? List<*> ?: return
+        if (saved.size < 5) return
+        val splits = saved[4] as? List<*> ?: return
         start(
             Host(
-                saved[0] as Boolean,
-                saved[1] as ClassLoader,
-                saved[2] as String,
-                saved[3] as String,
-                (saved[4] as List<*>).filterIsInstance<String>(),
+                saved[0] as? Boolean ?: return,
+                saved[1] as? ClassLoader ?: return,
+                saved[2] as? String ?: return,
+                saved[3] as? String ?: return,
+                splits.map { it as? String ?: return },
             )
         )
     }

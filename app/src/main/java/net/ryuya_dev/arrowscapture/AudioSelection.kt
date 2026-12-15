@@ -35,6 +35,13 @@ class AudioSelection(private val clock: () -> Long) {
 
         fun playback(source: String?) = source == "INTERNAL" || source == "MIC_AND_INTERNAL"
 
+        fun canSelectScope(
+            audioSwitchChecked: Boolean,
+            sourceVisible: Boolean,
+            sourceEnabled: Boolean,
+            sourceName: String?,
+        ) = audioSwitchChecked && sourceVisible && sourceEnabled && playback(sourceName)
+
         fun allowedUid(content: Int, owner: Int, caller: Int, target: Int) =
             target.takeIf { content == 1 && caller >= 0 && caller == owner && target >= 0 }
     }

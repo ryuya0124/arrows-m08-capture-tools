@@ -9,9 +9,11 @@ import android.os.SystemClock
 import android.view.View
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
+import android.widget.CompoundButton
 import android.widget.LinearLayout
 import android.widget.Spinner
 import android.widget.TextView
+import java.io.IOException
 import java.lang.ref.WeakReference
 import java.lang.reflect.Field
 import java.util.Collections
@@ -24,6 +26,10 @@ import net.ryuya_dev.arrowscapture.R
 
 /** M08 の録画ダイアログと、対応する録音設定の構築を結び付ける。 */
 class AudioHooks(private val runtime: HostRuntime) : HostHooks {
+    private companion object {
+        const val ROW_TAG = "arrows_capture_audio_scope_row"
+    }
+
     private val choices = AudioSelection(SystemClock::elapsedRealtime)
     private val dialogs = Collections.synchronizedMap(WeakHashMap<Any, WeakReference<Dialog>>())
     private val main = Handler(Looper.getMainLooper())
@@ -38,6 +44,12 @@ class AudioHooks(private val runtime: HostRuntime) : HostHooks {
             synchronized(dialogs) {
                 dialogs.values.none { it.get()?.row?.isAttachedToWindow == true }
             }
+
+    override fun dispose() {
+        main.removeCallbacksAndMessages(null)
+        choices.clear()
+        synchronized(dialogs) { dialogs.clear() }
+    }
 
     override fun settingsChanged() {
         if (!runtime.active()) choices.clear()
@@ -64,7 +76,7 @@ class AudioHooks(private val runtime: HostRuntime) : HostHooks {
         val selected =
             access.method(
                 "selected",
-                checkNotNull(binder.superclass),
+                binder,
                 "onItemSelected",
                 AdapterView::class.java,
                 View::class.java,
@@ -102,7 +114,12 @@ class AudioHooks(private val runtime: HostRuntime) : HostHooks {
             if (!runtime.active()) return@hook chain.proceed()
             starting.incrementAndGet()
             try {
-                val target = region.get(chain.thisObject)
+                val target =
+                    runCatching { region.get(chain.thisObject) }
+                        .getOrElse {
+                            runtime.warn(it)
+                            return@hook chain.proceed()
+                        }
                 val fallback = runtime.value(Option.APP_AUDIO_ONLY)
                 val only =
                     if (target == null) false
@@ -113,28 +130,62 @@ class AudioHooks(private val runtime: HostRuntime) : HostHooks {
             }
         }
         runtime.hook(audio, strict = true) { chain ->
-            if (!runtime.active() || appOnly.get() != true) return@hook chain.proceed()
-            val context = chain.args.filterIsInstance<Context>().single()
-            val uid = TargetBridge.request(context)
+            if (appOnly.get() != true) return@hook chain.proceed()
+            val uid =
+                try {
+                    val context =
+                        chain.args.filterIsInstance<Context>().firstOrNull()
+                            ?: currentContext()
+                            ?: throw IOException("録音用のコンテキストを取得できませんでした")
+                    TargetBridge.request(context)
+                } catch (error: IOException) {
+                    throw error
+                } catch (error: Throwable) {
+                    if (error is InterruptedException) Thread.currentThread().interrupt()
+                    throw IOException("録音対象を確認できませんでした", error)
+                }
             audioUid.withValue(uid) { chain.proceed() }
         }
         runtime.hook(Builder::class.java.getDeclaredMethod("build"), strict = true) { chain ->
             val uid = audioUid.get()
-            if (uid != null && uid >= 0) (chain.thisObject as Builder).addMatchingUid(uid)
+            if (uid != null) {
+                try {
+                    (chain.thisObject as Builder).addMatchingUid(uid)
+                } catch (error: RuntimeException) {
+                    throw IOException("録音対象のアプリを限定できませんでした", error)
+                }
+            }
             chain.proceed()
         }
         runCatching { runtime.api.deoptimize(audio) }
     }
 
-    private fun key(target: Any?): AudioSelection.Target? {
-        val cookie = target?.read("launchCookie")?.read("binder") as? IBinder ?: return null
-        return AudioSelection.Target(cookie, target.required("taskId") as Int)
-    }
+    private fun key(target: Any?): AudioSelection.Target? =
+        runCatching {
+                val cookie =
+                    target?.read("launchCookie")?.read("binder") as? IBinder
+                        ?: return@runCatching null
+                val taskId = target.read("taskId") as? Int ?: return@runCatching null
+                AudioSelection.Target(cookie, taskId)
+            }
+            .onFailure(runtime::warn)
+            .getOrNull()
 
-    private inner class Dialog(val row: LinearLayout, val source: Spinner, val scope: Spinner) {
+    private inner class Dialog(
+        val row: LinearLayout,
+        val source: Spinner,
+        val scope: Spinner,
+        val audioSwitch: CompoundButton?,
+    ) {
         fun refresh(binder: Any) {
             val app = binder.read("selectedScreenShareOption")?.read("mode") == 0
-            val available = AudioSelection.playback((source.selectedItem as? Enum<*>)?.name)
+            val available =
+                AudioSelection.canSelectScope(
+                    audioSwitch?.isChecked ?: true,
+                    source.visibility == View.VISIBLE,
+                    source.isEnabled,
+                    (source.selectedItem as? Enum<*>)?.name,
+                )
             row.visibility = if (runtime.active() && app) View.VISIBLE else View.GONE
             scope.isEnabled = available
             row.alpha = if (available) 1f else .4f
@@ -142,18 +193,39 @@ class AudioHooks(private val runtime: HostRuntime) : HostHooks {
     }
 
     private fun attach(binder: Any) {
-        val source = options.get(binder) as Spinner
-        if (dialogs[binder]?.get()?.source === source) return
+        val source = options.get(binder) as? Spinner ?: return
+        val audioSwitch = runCatching { binder.read("audioSwitch") as? CompoundButton }.getOrNull()
         val audio = runCatching { binder.read("audioView") as? View }.getOrNull()
         val anchor =
             audio?.takeIf { it.parent is LinearLayout }
                 ?: generateSequence<View>(source) { it.parent as? View }
-                    .first { (it.parent as? LinearLayout)?.orientation == LinearLayout.VERTICAL }
-        val parent = anchor.parent as LinearLayout
+                    .firstOrNull { (it.parent as? LinearLayout)?.orientation == LinearLayout.VERTICAL }
+                ?: return
+        val parent = anchor.parent as? LinearLayout ?: return
+        val existing = dialogs[binder]?.get()
+        if (existing != null && existing.source === source && existing.audioSwitch === audioSwitch) {
+            existing.refresh(binder)
+            if (existing.row.parent === parent) return
+            (existing.row.parent as? LinearLayout)?.removeView(existing.row)
+            insertRow(parent, anchor, existing.row)
+            return
+        }
         val context = source.context
-        val strings = context.createPackageContext(BuildConfig.APPLICATION_ID, 0)
-        val row = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        val label = TextView(context).apply { text = strings.getString(R.string.audio_scope) }
+        val strings =
+            runCatching { context.createPackageContext(BuildConfig.APPLICATION_ID, 0) }
+                .onFailure(runtime::warn)
+                .getOrNull()
+        val japanese = context.resources.configuration.locales[0].language == "ja"
+        fun textFor(id: Int, ja: String, en: String) =
+            strings?.getString(id) ?: if (japanese) ja else en
+        val row =
+            LinearLayout(context).apply {
+                tag = ROW_TAG
+                orientation = LinearLayout.VERTICAL
+            }
+        val label = TextView(context).apply {
+            text = textFor(R.string.audio_scope, "内部音声の範囲", "Playback audio")
+        }
         val scope =
             Spinner(context, Spinner.MODE_DROPDOWN).apply {
                 id = View.generateViewId()
@@ -163,8 +235,8 @@ class AudioHooks(private val runtime: HostRuntime) : HostHooks {
                             context,
                             android.R.layout.simple_spinner_item,
                             listOf(
-                                strings.getString(R.string.audio_target),
-                                strings.getString(R.string.audio_device),
+                                textFor(R.string.audio_target, "対象アプリのみ", "Selected app only"),
+                                textFor(R.string.audio_device, "端末全体", "Entire device"),
                             ),
                         )
                         .apply {
@@ -175,8 +247,13 @@ class AudioHooks(private val runtime: HostRuntime) : HostHooks {
         label.labelFor = scope.id
         row.addView(label, -1, -2)
         row.addView(scope, -1, -2)
-        val state = Dialog(row, source, scope)
+        val state = Dialog(row, source, scope, audioSwitch)
         state.refresh(binder)
+        val binderRef = WeakReference(binder)
+        fun refresh() {
+            val host = binderRef.get() ?: return
+            runCatching { state.refresh(host) }.onFailure(runtime::warn)
+        }
         val original = source.onItemSelectedListener
         source.onItemSelectedListener =
             object : AdapterView.OnItemSelectedListener {
@@ -187,15 +264,36 @@ class AudioHooks(private val runtime: HostRuntime) : HostHooks {
                     id: Long,
                 ) {
                     original?.onItemSelected(parent, view, position, id)
-                    runCatching { state.refresh(binder) }.onFailure(runtime::warn)
+                    refresh()
                 }
 
                 override fun onNothingSelected(parent: AdapterView<*>?) {
                     original?.onNothingSelected(parent)
-                    runCatching { state.refresh(binder) }.onFailure(runtime::warn)
+                    refresh()
                 }
             }
+        if (audioSwitch != null) {
+            // 読み取り失敗とリスナー未設定を区別し、純正のリスナーを失わないようにする。
+            runCatching {
+                    audioSwitch.read("mOnCheckedChangeListener")
+                        as CompoundButton.OnCheckedChangeListener?
+                }
+                .onSuccess { previous ->
+                    audioSwitch.setOnCheckedChangeListener { button, checked ->
+                        previous?.onCheckedChanged(button, checked)
+                        refresh()
+                    }
+                }
+                .onFailure(runtime::warn)
+        }
         dialogs[binder] = WeakReference(state)
+        insertRow(parent, anchor, row)
+    }
+
+    private fun insertRow(parent: LinearLayout, anchor: View, row: LinearLayout) {
+        for (index in parent.childCount - 1 downTo 0) {
+            if (parent.getChildAt(index).tag == ROW_TAG) parent.removeViewAt(index)
+        }
         parent.addView(row, parent.indexOfChild(anchor) + 1, LinearLayout.LayoutParams(-1, -2))
     }
 

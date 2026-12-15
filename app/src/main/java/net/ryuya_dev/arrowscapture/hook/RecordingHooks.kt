@@ -8,7 +8,6 @@ import android.view.SurfaceControl
 import android.view.SurfaceControl.Transaction
 import android.view.WindowManager
 import java.lang.reflect.Method
-import java.util.Collections
 import java.util.WeakHashMap
 import net.ryuya_dev.arrowscapture.Option
 import net.ryuya_dev.arrowscapture.RecordingTransform
@@ -17,16 +16,15 @@ import net.ryuya_dev.arrowscapture.SecureCapturePolicy
 
 /** 純正の録画用ディスプレイに対して、合成前のミラーだけを調整する。 */
 class RecordingHooks(private val runtime: HostRuntime) : HostHooks {
-    private class Session(val token: Any, val initial: Int) {
-        var activity: Any? = null
+    private class Session(val token: Any, val initial: Int) : WindowPinState() {
         var source: SurfaceControl? = null
         var mirror: SurfaceControl? = null
-        var waiting = false
         var lastRotation = initial
         val policy = RotationPolicy(initial, true, true)
     }
 
-    private val sessions = Collections.synchronizedMap(WeakHashMap<Any, Session>())
+    private val sessions = WeakHashMap<Any, Session>()
+
     private lateinit var updateMirror: Method
     private lateinit var fetchSize: Method
     private lateinit var stop: Method
@@ -46,7 +44,19 @@ class RecordingHooks(private val runtime: HostRuntime) : HostHooks {
 
     private val mirrorSurface by lazy { resolveMirror() }
 
-    override fun idleForHotReload() = sessions.isEmpty()
+    private fun sessionFor(recorder: Any) = synchronized(sessions) { sessions[recorder] }
+
+    override fun idleForHotReload() =
+        synchronized(sessions) {
+            sessions.keys.removeAll { recorder ->
+                runCatching { recorder.read("mContentRecordingSession") == null }.getOrDefault(false)
+            }
+            sessions.isEmpty()
+        }
+
+    override fun dispose() {
+        synchronized(sessions) { sessions.clear() }
+    }
 
     override fun install(access: Access) {
         val owner = access.owner("mirror", "com.android.server.wm.ContentRecorder")
@@ -63,11 +73,16 @@ class RecordingHooks(private val runtime: HostRuntime) : HostHooks {
         stop = access.method("stop", owner, "stopMediaProjection", integer)
         val clear = access.method("clear", owner, "clearContentRecordingSession")
         val update = access.method("update", owner, "updateRecording")
-        runtime.hook(clear) { chain ->
-            try {
-                chain.proceed()
-            } finally {
-                sessions.remove(chain.thisObject)
+        val removed =
+            owner.declaredMethods.firstOrNull { it.name == "onRemoved" && it.parameterCount == 0 }
+        // 一時停止でも呼ばれる stopRecording では固定先を破棄しない。
+        for (method in listOfNotNull(clear, removed).distinct()) {
+            runtime.hook(method) { chain ->
+                try {
+                    chain.proceed()
+                } finally {
+                    synchronized(sessions) { sessions.remove(chain.thisObject) }
+                }
             }
         }
         runtime.hook(updateMirror) { chain ->
@@ -90,37 +105,26 @@ class RecordingHooks(private val runtime: HostRuntime) : HostHooks {
         runtime.hook(update) { chain ->
             val result = chain.proceed()
             val recorder = checkNotNull(chain.thisObject)
-            val session = sessions[recorder]
-            if (runtime.active() && session != null) {
+            val session = sessionFor(recorder)
+            if (runtime.active() && session != null && !session.stopping) {
                 runCatching {
                         if (
-                            owned(recorder) &&
-                                recorder.read("mContentRecordingSession") === session.token &&
-                                recorder.read("mRecordedSurface") != null
-                        ) {
-                            // 180度の回転では縦横の寸法が変わらず、純正側が更新を省く場合がある。
-                            val rotationChanged =
-                                runtime.value(Option.ROTATION) &&
-                                    rotationOf(recorder.required("mRecordedWindowContainer")) !=
-                                        session.lastRotation
-                            val window = session.activity?.call("findMainWindow", false)
-                            val replace =
-                                session.activity != null &&
-                                    !session.waiting &&
-                                    (window == null ||
-                                        window.call("getSurfaceControl") !== session.source ||
-                                        !available(window))
-                            if (
-                                rotationChanged ||
-                                    replace ||
-                                    session.waiting &&
-                                        window != null &&
-                                        available(window) &&
-                                        (window.required("mWindowFrames").read("mFrame") as? Rect)
-                                            ?.isEmpty == false
-                            )
-                                refresh(recorder)
+                            !owned(recorder) ||
+                                recorder.read("mContentRecordingSession") !== session.token ||
+                                recorder.read("mRecordedSurface") == null
+                        ) return@runCatching
+                        if (session.mustStop(runtime.value(Option.SINGLE_WINDOW))) {
+                            stopOnce(recorder, session)
+                            return@runCatching
                         }
+                        val container =
+                            recorder.read("mRecordedWindowContainer") ?: return@runCatching
+                        val rotation = rotationOf(container) ?: return@runCatching
+                        // 180度の回転では縦横の寸法が変わらず、純正側が更新を省く場合がある。
+                        if (
+                            (runtime.value(Option.ROTATION) && rotation != session.lastRotation) ||
+                                needsWindowRefresh(session, container)
+                        ) refresh(recorder)
                     }
                     .onFailure { fail(recorder, it) }
             }
@@ -140,21 +144,37 @@ class RecordingHooks(private val runtime: HostRuntime) : HostHooks {
             .forEach { runCatching { runtime.api.deoptimize(it) } }
     }
 
-    private fun owned(recorder: Any): Boolean =
+    private fun owned(recorder: Any) =
         SecureCapturePolicy.ownsDisplay(
-            recorder.required("mDisplayContent").required("mDisplayInfo").read("ownerPackageName")
+            recorder.read("mDisplayContent")?.read("mDisplayInfo")?.read("ownerPackageName")
         )
 
     private fun rotationOf(container: Any) =
-        container.required("mDisplayContent").required("mDisplayInfo").required("rotation") as Int
+        container.read("mDisplayContent")?.read("mDisplayInfo")?.read("rotation") as? Int
 
-    private fun available(window: Any): Boolean {
+    private fun needsWindowRefresh(session: Session, container: Any): Boolean {
+        if (!session.pinned) {
+            return session.waiting && container.call("getTopMostActivity") != null
+        }
+        val window =
+            session.activityRef?.get()?.call("findMainWindow", false) ?: return !session.waiting
+        val surface = window.call("getSurfaceControl") as? SurfaceControl
+        if (!session.waiting) return surface !== session.source || !available(window, surface)
+        return available(window, surface) &&
+            (window.read("mWindowFrames")?.read("mFrame") as? Rect)?.isEmpty == false
+    }
+
+    private fun available(window: Any, surface: SurfaceControl?): Boolean {
         val attrs = window.required("mAttrs") as WindowManager.LayoutParams
         return SecureCapturePolicy.canPin(
             attrs.flags,
             window.call("isAttached") == true,
-            (window.call("getSurfaceControl") as? SurfaceControl)?.isValid == true,
+            surface?.isValid == true,
         )
+    }
+
+    private fun stopOnce(recorder: Any, session: Session?) {
+        if (session == null || session.beginStop()) stop.invoke(recorder, 4)
     }
 
     private fun transform(recorder: Any, tx: Transaction, bounds: Rect, output: Point) {
@@ -162,58 +182,69 @@ class RecordingHooks(private val runtime: HostRuntime) : HostHooks {
         val type = token.call("getContentToRecord") as Int
         if (type !in 0..1) return
         val container = recorder.read("mRecordedWindowContainer") ?: return
-        val rotation = rotationOf(container)
+        val rotation = rotationOf(container) ?: return
         val session =
-            sessions[recorder]?.takeIf { it.token === token }
-                ?: Session(token, rotation).also { sessions[recorder] = it }
+            synchronized(sessions) {
+                sessions[recorder]?.takeIf { it.token === token }
+                    ?: Session(token, rotation).also { sessions[recorder] = it }
+            }
+        if (session.stopping) return
         session.lastRotation = rotation
         val primary = recorder.read("mRecordedSurface") as? SurfaceControl ?: return
         val pin = type == 1 && runtime.value(Option.SINGLE_WINDOW)
         val rotate = runtime.value(Option.ROTATION)
-        if (!pin && session.activity != null) {
+        if (session.mustStop(pin)) {
             // 録画の途中で対象範囲が広がらないよう固定解除時は終了する。
-            stop.invoke(recorder, 4)
+            stopOnce(recorder, session)
             return
+        }
+        if (!pin && session.waiting) {
+            session.waiting = false
+            allMirrors(recorder, primary).forEach { if (it.isValid) tx.setAlpha(it, 1f) }
         }
         if (!pin && !rotate) return
         val source: Rect
         val surfaces: Set<SurfaceControl>
         if (pin) {
-            val activity =
-                session.activity
-                    ?: checkNotNull(container.call("getTopMostActivity")).also {
-                        session.activity = it
-                    }
-            val window = activity.call("findMainWindow", false)
-            val frame = window?.required("mWindowFrames")?.read("mFrame") as? Rect
+            val activity = session.activity { container.call("getTopMostActivity") }
+            val window = activity?.call("findMainWindow", false)
+            val frame = window?.read("mWindowFrames")?.read("mFrame") as? Rect
+            val target = window?.call("getSurfaceControl") as? SurfaceControl
             if (
                 window == null ||
                     frame == null ||
                     frame.isEmpty ||
-                    !available(window) ||
+                    target == null ||
+                    !available(window, target) ||
                     output.x <= 0 ||
                     output.y <= 0
             ) {
                 session.waiting = true
-                allMirrors(recorder, primary).forEach { tx.setAlpha(it, 0f) }
+                allMirrors(recorder, primary, session.mirror).forEach {
+                    if (it.isValid) tx.setAlpha(it, 0f)
+                }
                 return
             }
-            val target = window.call("getSurfaceControl") as SurfaceControl
             if (session.source !== target || session.mirror !== primary || !primary.isValid) {
                 // 純正のトランザクションが適用される前に、タスクと追加レイヤーを一緒に外す。
                 val next = mirrorSurface.invoke(null, target) as SurfaceControl
                 check(next.isValid)
                 val parent =
                     recorder.required("mDisplayContent").call("getSurfaceControl") as SurfaceControl
-                val previous = allMirrors(recorder, primary)
+                val previous = allMirrors(recorder, primary, session.mirror)
                 tx.reparent(next, parent)
-                previous.forEach { if (it.isValid) tx.reparent(it, null) }
+                tx.setVisibility(next, true)
+                previous.forEach {
+                    if (it.isValid && it !== next) {
+                        tx.setVisibility(it, false)
+                        tx.reparent(it, null)
+                    }
+                }
                 recorder.write("mRecordedSurface", next)
-                recorder.write("mMirroredSurfaces", arrayListOf(next))
+                recorder.replaceOptionalCollection("mMirroredSurfaces", next)
                 session.source = target
                 session.mirror = next
             }
-            session.waiting = false
             source = frame
             surfaces = setOf(checkNotNull(session.mirror))
         } else {
@@ -238,9 +269,14 @@ class RecordingHooks(private val runtime: HostRuntime) : HostHooks {
         }
     }
 
-    private fun allMirrors(recorder: Any, primary: SurfaceControl): Set<SurfaceControl> = buildSet {
+    private fun allMirrors(
+        recorder: Any,
+        primary: SurfaceControl,
+        previous: SurfaceControl? = null,
+    ): Set<SurfaceControl> = buildSet {
         add(primary)
-        val extra = runCatching { recorder.read("mMirroredSurfaces") }.getOrNull() as? List<*>
+        if (previous != null) add(previous)
+        val extra = runCatching { recorder.read("mMirroredSurfaces") }.getOrNull() as? Collection<*>
         extra?.filterIsInstanceTo(this)
     }
 
@@ -255,44 +291,50 @@ class RecordingHooks(private val runtime: HostRuntime) : HostHooks {
     override fun settingsChanged() {
         val recorders = synchronized(sessions) { sessions.keys.toList() }
         for (recorder in recorders) {
-            val wm = recorder.required("mDisplayContent").required("mWmService")
-            (wm.required("mH") as Handler).post {
-                runCatching {
-                        synchronized(wm.required("mGlobalLock")) {
-                            val current = sessions[recorder] ?: return@synchronized
-                            if (
+            runCatching { postSettingsChange(recorder) }.onFailure(runtime::warn)
+        }
+    }
+
+    private fun postSettingsChange(recorder: Any) {
+        val wm = recorder.read("mDisplayContent")?.read("mWmService") ?: return
+        (wm.required("mH") as Handler).post {
+            runCatching {
+                    synchronized(wm.required("mGlobalLock")) {
+                        val current = sessionFor(recorder) ?: return@synchronized
+                        if (
+                            current.stopping ||
                                 !owned(recorder) ||
-                                    recorder.read("mContentRecordingSession") !== current.token
-                            )
-                                return@synchronized
-                            if (
-                                current.activity != null &&
-                                    (!runtime.active() || !runtime.value(Option.SINGLE_WINDOW))
-                            ) {
-                                stop.invoke(recorder, 4)
-                            } else if (recorder.read("mRecordedSurface") != null) {
-                                refresh(recorder)
-                            }
+                                recorder.read("mContentRecordingSession") !== current.token
+                        ) return@synchronized
+                        if (current.mustStop(runtime.active() && runtime.value(Option.SINGLE_WINDOW))) {
+                            stopOnce(recorder, current)
+                        } else if (recorder.read("mRecordedSurface") != null) {
+                            refresh(recorder)
                         }
                     }
-                    .onFailure(runtime::warn)
-            }
+                }
+                .onFailure(runtime::warn)
         }
     }
 
     private fun fail(recorder: Any, error: Throwable, tx: Transaction? = null) {
         runtime.warn(error)
         runCatching {
-            if (
-                !owned(recorder) ||
-                    !runtime.value(Option.SINGLE_WINDOW) ||
-                    recorder.read("mContentRecordingSession")?.call("getContentToRecord") != 1
-            )
-                return
-            val surface = recorder.read("mRecordedSurface") as? SurfaceControl
-            if (tx != null && surface != null)
-                allMirrors(recorder, surface).forEach { runCatching { tx.setAlpha(it, 0f) } }
-            stop.invoke(recorder, 4)
-        }
+                val token = recorder.read("mContentRecordingSession") ?: return
+                val session = sessionFor(recorder)?.takeIf { it.token === token }
+                if (
+                    !owned(recorder) ||
+                        (!runtime.value(Option.SINGLE_WINDOW) && session?.pinned != true) ||
+                        token.call("getContentToRecord") != 1
+                ) return
+                val surface = recorder.read("mRecordedSurface") as? SurfaceControl
+                if (tx != null && surface != null) {
+                    allMirrors(recorder, surface, session?.mirror).forEach {
+                        runCatching { if (it.isValid) tx.setAlpha(it, 0f) }
+                    }
+                }
+                stopOnce(recorder, session)
+            }
+            .onFailure(runtime::warn)
     }
 }

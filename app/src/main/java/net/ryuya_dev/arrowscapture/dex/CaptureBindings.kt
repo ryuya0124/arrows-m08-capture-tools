@@ -5,6 +5,9 @@ import org.luckypray.dexkit.result.MethodData
 
 /** 文字列と型、呼び出し先の組み合わせから候補を一意に絞り込む。 */
 object CaptureBindings {
+    val FRAMEWORK_KEYS = setOf("update", "clear", "mirror", "size", "stop")
+    val SYSTEM_UI_KEYS = setOf("start", "region", "audio", "request", "bind", "selected", "options")
+
     private fun DexKitBridge.uniqueClass(vararg anchors: String) =
         findClass { matcher { usingStrings(*anchors) } }.single()
 
@@ -87,10 +90,12 @@ object CaptureBindings {
                     }
                     .descriptor,
             "selected" to
-                checkNotNull(dialog.superClass)
-                    .methods
+                generateSequence(dialog.superClass) { it.superClass }
+                    .flatMap { it.methods.asSequence() }
                     .single {
-                        it.accepts("android.widget.AdapterView", "android.view.View", "int", "long")
+                        it.name == "onItemSelected" &&
+                            it.returnTypeName == "void" &&
+                            it.accepts("android.widget.AdapterView", "android.view.View", "int", "long")
                     }
                     .descriptor,
             "options" to dialog.fields.single { it.typeName == "android.widget.Spinner" }.descriptor,

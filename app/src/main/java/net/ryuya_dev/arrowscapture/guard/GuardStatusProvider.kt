@@ -3,6 +3,7 @@ package net.ryuya_dev.arrowscapture.guard
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
+import android.content.pm.PackageManager
 import android.database.Cursor
 import android.net.Uri
 import android.os.Binder
@@ -23,13 +24,19 @@ class GuardStatusProvider : ContentProvider() {
         val expected =
             when (host) {
                 Settings.SYSTEM -> 1000
-                "systemui" -> ctx.packageManager.getPackageUid(Settings.SYSTEM_UI, 0)
+                "systemui" ->
+                    try {
+                        ctx.packageManager.getPackageUid(Settings.SYSTEM_UI, 0)
+                    } catch (error: PackageManager.NameNotFoundException) {
+                        throw SecurityException("報告元のアプリを確認できません", error)
+                    }
                 else -> return null
             }
         if (caller != Process.myUid() && caller != expected) throw SecurityException("報告元が異なります")
         store(ctx)
             .edit()
             .putInt("$host.pid", Binder.getCallingPid())
+            .putInt("$host.version", extras.getInt("version", -1))
             .putInt("$host.strikes", extras.getInt("strikes"))
             .putBoolean("$host.blocked", extras.getBoolean("blocked"))
             .putString("$host.source", extras.getString("source"))

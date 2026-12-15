@@ -45,6 +45,19 @@ class AudioSelectionTest {
     }
 
     @Test
+    fun scopeRequiresRecordingAndAVisibleEnabledPlaybackSource() {
+        for (source in listOf("INTERNAL", "MIC_AND_INTERNAL")) {
+            assertTrue(AudioSelection.canSelectScope(true, true, true, source))
+            assertFalse(AudioSelection.canSelectScope(false, true, true, source))
+            assertFalse(AudioSelection.canSelectScope(true, false, true, source))
+            assertFalse(AudioSelection.canSelectScope(true, true, false, source))
+        }
+        for (source in listOf("NONE", "MIC", null)) {
+            assertFalse(AudioSelection.canSelectScope(true, true, true, source))
+        }
+    }
+
+    @Test
     fun requiresAnOwnedAppSessionAndValidUid() {
         assertEquals(12500, AudioSelection.allowedUid(1, 10001, 10001, 12500))
         assertNull(AudioSelection.allowedUid(0, 10001, 10001, 12500))

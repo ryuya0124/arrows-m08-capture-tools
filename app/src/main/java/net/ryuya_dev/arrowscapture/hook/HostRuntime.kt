@@ -13,16 +13,18 @@ class HostRuntime(val api: XposedInterface, val prefs: SharedPreferences) {
     @Volatile var ready = false
 
     fun value(option: Option) =
-        runCatching { prefs.getBoolean(option.key, option.initial) }.getOrDefault(false)
+        runCatching { prefs.getBoolean(option.key, option.initial) }.getOrElse { fallbackFor(option) }
 
     fun active() = ready && value(Option.ENABLED)
 
+    @Synchronized
     fun hook(target: Executable, strict: Boolean = false, callback: XposedInterface.Hooker) {
         val builder = api.hook(target)
         if (strict) builder.setExceptionMode(XposedInterface.ExceptionMode.PASSTHROUGH)
         handles += builder.intercept(callback)
     }
 
+    @Synchronized
     fun rollback() {
         ready = false
         handles.forEach { runCatching { it.unhook() } }
@@ -32,10 +34,14 @@ class HostRuntime(val api: XposedInterface, val prefs: SharedPreferences) {
     fun warn(error: Throwable) = Log.w(Settings.LOG_TAG, "録画機能の処理に失敗しました", error)
 }
 
+internal fun fallbackFor(option: Option) = if (option == Option.ENABLED) false else option.initial
+
 interface HostHooks {
     fun install(access: Access)
 
     fun idleForHotReload(): Boolean
 
     fun settingsChanged()
+
+    fun dispose() {}
 }

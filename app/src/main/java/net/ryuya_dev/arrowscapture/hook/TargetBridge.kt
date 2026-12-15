@@ -6,13 +6,16 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Parcel
 import android.os.ResultReceiver
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import net.ryuya_dev.arrowscapture.AudioSelection
 import net.ryuya_dev.arrowscapture.Settings
 
@@ -43,25 +46,38 @@ class TargetBridge(private val context: Context, private val runtime: HostRuntim
     }
 
     override fun onReceive(context: Context, intent: Intent) {
+        val result =
+            runCatching { intent.getParcelableExtra("receiver", ResultReceiver::class.java) }
+                .onFailure(runtime::warn)
+                .getOrNull() ?: return
         runCatching {
                 val caller = sentFromUid
-                if (
-                    caller < 0 ||
-                        intent.action != ACTION ||
-                        intent.getStringExtra("operation") != "audio_uid" ||
-                        sentFromPackage != Settings.SYSTEM_UI ||
-                        context.packageManager.getPackageUid(Settings.SYSTEM_UI, 0) != caller
-                )
-                    return
-                val result =
-                    intent.getParcelableExtra("receiver", ResultReceiver::class.java) ?: return
                 val uid =
-                    if (runtime.active()) runCatching { resolve(caller) }.getOrNull() else null
-                if (uid == null) result.send(Activity.RESULT_CANCELED, Bundle.EMPTY)
-                else result.send(Activity.RESULT_OK, Bundle().apply { putInt("uid", uid) })
+                    if (
+                        caller >= 0 &&
+                            intent.action == ACTION &&
+                            intent.getStringExtra("operation") == "audio_uid" &&
+                            sentFromPackage == Settings.SYSTEM_UI &&
+                            systemUiUid(context) == caller &&
+                            runtime.active()
+                    ) {
+                        resolve(caller)
+                    } else null
+                if (uid != null) {
+                    result.send(Activity.RESULT_OK, Bundle().apply { putInt("uid", uid) })
+                    return
+                }
             }
             .onFailure(runtime::warn)
+        runCatching { result.send(Activity.RESULT_CANCELED, Bundle.EMPTY) }.onFailure(runtime::warn)
     }
+
+    private fun systemUiUid(context: Context): Int? =
+        try {
+            context.packageManager.getPackageUid(Settings.SYSTEM_UI, 0)
+        } catch (_: PackageManager.NameNotFoundException) {
+            null
+        }
 
     private fun resolve(caller: Int): Int? {
         val wm =
@@ -91,28 +107,43 @@ class TargetBridge(private val context: Context, private val runtime: HostRuntim
         private const val ACTION = "net.ryuya_dev.arrowscapture.AUDIO_TARGET"
         private const val PERMISSION = "android.permission.MANAGE_MEDIA_PROJECTION"
 
+        /** 別プロセスでモジュール固有の匿名クラスを復元する必要がないようにする。 */
+        private fun ResultReceiver.forTransport(): ResultReceiver {
+            val parcel = Parcel.obtain()
+            return try {
+                writeToParcel(parcel, 0)
+                parcel.setDataPosition(0)
+                ResultReceiver.CREATOR.createFromParcel(parcel)
+            } finally {
+                parcel.recycle()
+            }
+        }
+
         /** 結果は Binder スレッドで受け取り、呼び出し元のメインループに依存しない。 */
         fun request(context: Context): Int {
             val latch = CountDownLatch(1)
-            var uid = -1
+            val uid = AtomicInteger(-1)
             val receiver =
                 object : ResultReceiver(null) {
                     override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
-                        if (resultCode == Activity.RESULT_OK)
-                            uid = resultData?.getInt("uid", -1) ?: -1
-                        latch.countDown()
+                        try {
+                            if (resultCode == Activity.RESULT_OK)
+                                uid.set(resultData?.getInt("uid", -1) ?: -1)
+                        } finally {
+                            latch.countDown()
+                        }
                     }
                 }
             val intent =
                 Intent(ACTION)
                     .setPackage("android")
                     .putExtra("operation", "audio_uid")
-                    .putExtra("receiver", receiver)
+                    .putExtra("receiver", receiver.forTransport())
             val options = BroadcastOptions.makeBasic().setShareIdentityEnabled(true)
             context.sendBroadcast(intent, PERMISSION, options.toBundle())
-            if (!latch.await(1500, TimeUnit.MILLISECONDS) || uid < 0)
-                throw IOException("録画対象のアプリを確認できませんでした")
-            return uid
+            val target = if (latch.await(1500, TimeUnit.MILLISECONDS)) uid.get() else -1
+            if (target < 0) throw IOException("録画対象のアプリを確認できませんでした")
+            return target
         }
     }
 }

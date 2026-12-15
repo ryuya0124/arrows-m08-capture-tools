@@ -23,11 +23,20 @@ class DexFeatureCache(
         } + "|${Build.FINGERPRINT}|${Build.VERSION.SDK_INT}"
     private val key = "1|${BuildConfig.VERSION_CODE}|$signature"
 
-    fun read(): Map<String, String>? =
+    companion object {
+        fun validBindings(system: Boolean, bindings: Map<String, String>): Boolean {
+            val keys = if (system) CaptureBindings.FRAMEWORK_KEYS else CaptureBindings.SYSTEM_UI_KEYS
+            return keys.all { !bindings[it].isNullOrBlank() }
+        }
+    }
+
+    fun read(system: Boolean): Map<String, String>? =
         runCatching {
                 val props = HostFiles.read(file)
-                if (props.remove("signature") != key || props.isEmpty()) return null
-                props.stringPropertyNames().associateWith { props.getProperty(it) }
+                if (props.remove("signature") != key) return null
+                props.stringPropertyNames()
+                    .associateWith { props.getProperty(it) }
+                    .takeIf { validBindings(system, it) }
             }
             .getOrNull()
 

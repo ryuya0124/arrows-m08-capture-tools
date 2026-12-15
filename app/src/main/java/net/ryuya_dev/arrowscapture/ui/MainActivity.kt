@@ -71,7 +71,7 @@ class MainActivity : AppCompatActivity() {
             connection = label(R.string.disconnected, 18)
             targets = label()
             button(R.string.refresh) {
-                VectorServiceHolder.triggerAutoHotReloadIfStale()
+                VectorServiceHolder.triggerAutoHotReloadIfStale(force = true)
                 refresh.run()
             }
         }
@@ -196,6 +196,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun render(service: XposedService?) {
+        if (isFinishing || isDestroyed) return
         prefs = runCatching { service?.getRemotePreferences(Settings.PREFS_GROUP) }.getOrNull()
         val running = runCatching { service?.runningTargets }.getOrNull().orEmpty()
         val hosts =
@@ -241,6 +242,14 @@ class MainActivity : AppCompatActivity() {
             }
         diagnostics.text =
             hosts.joinToString("\n") { (host, name, target) ->
+                if (
+                    !SettingsUiPolicy.matchesReport(
+                        target?.pid,
+                        reports.getInt("$host.pid", -1),
+                        reports.getInt("$host.version", -1),
+                        BuildConfig.VERSION_CODE,
+                    )
+                ) return@joinToString getString(R.string.waiting, name)
                 val status =
                     when {
                         reports.getBoolean("$host.blocked", false) -> R.string.blocked
@@ -255,26 +264,25 @@ class MainActivity : AppCompatActivity() {
                         "reflection" -> R.string.fallback
                         else -> R.string.unavailable
                     }
-                if (target == null || reports.getInt("$host.pid", -1) != target.pid)
-                    getString(R.string.waiting, name)
-                else
-                    getString(
-                        R.string.diagnostic,
-                        name,
-                        getString(status),
-                        reports.getInt("$host.strikes", 0),
-                        getString(source),
-                    )
+                getString(
+                    R.string.diagnostic,
+                    name,
+                    getString(status),
+                    reports.getInt("$host.strikes", 0),
+                    getString(source),
+                )
             }
         reset.isEnabled = prefs != null
         binding = true
         try {
             val values = runCatching { prefs?.all }.getOrNull()
             val enabled = values?.get(Option.ENABLED.key) as? Boolean ?: true
+            val rotation = values?.get(Option.ROTATION.key) as? Boolean ?: Option.ROTATION.initial
             switches.forEach { (option, views) ->
                 val (row, switch) = views
                 switch.isChecked = values?.get(option.key) as? Boolean ?: option.initial
-                switch.isEnabled = values != null && (enabled || option == Option.ENABLED)
+                switch.isEnabled =
+                    values != null && SettingsUiPolicy.canToggle(option, enabled, rotation)
                 row.alpha = if (switch.isEnabled) 1f else .45f
             }
         } finally {
