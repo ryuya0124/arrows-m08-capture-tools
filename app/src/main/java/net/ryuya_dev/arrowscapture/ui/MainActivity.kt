@@ -276,7 +276,7 @@ class MainActivity : AppCompatActivity() {
         binding = true
         try {
             val values = runCatching { prefs?.all }.getOrNull()
-            val enabled = values?.get(Option.ENABLED.key) as? Boolean ?: true
+            val enabled = values?.get(Option.ENABLED.key) as? Boolean ?: Option.ENABLED.initial
             val rotation = values?.get(Option.ROTATION.key) as? Boolean ?: Option.ROTATION.initial
             switches.forEach { (option, views) ->
                 val (row, switch) = views

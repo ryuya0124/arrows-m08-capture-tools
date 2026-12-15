@@ -23,6 +23,7 @@ class AccessTest {
 
     private class Child : Middle() {
         val mirrors = arrayListOf("previous")
+        var mutableMirrors: ArrayList<String>? = null
         val extra = linkedSetOf("old")
         val other = "text"
     }
@@ -55,10 +56,11 @@ class AccessTest {
     @Test
     fun optionalMirrorsSupportMissingAndVaryingFieldTypes() {
         val child = Child()
-        for (field in listOf("missing", "mirrors", "extra", "other")) {
+        for (field in listOf("missing", "mirrors", "mutableMirrors", "extra", "other")) {
             child.replaceOptionalCollection(field, "next")
         }
         assertEquals(listOf("next"), child.mirrors)
+        assertEquals(listOf("next"), child.mutableMirrors)
         assertEquals(setOf("next"), child.extra)
         assertEquals("text", child.other)
     }

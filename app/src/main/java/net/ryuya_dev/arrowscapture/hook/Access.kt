@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import java.lang.reflect.Field
 import java.lang.reflect.Method
+import java.lang.reflect.Modifier
 import java.util.concurrent.ConcurrentHashMap
 import org.luckypray.dexkit.wrap.DexField
 import org.luckypray.dexkit.wrap.DexMethod
@@ -69,7 +70,7 @@ internal fun Any.replaceOptionalCollection(name: String, element: Any) {
         val field = member(name)
         if (!Collection::class.java.isAssignableFrom(field.type)) return
         val replacement = arrayListOf(element)
-        if (field.type.isInstance(replacement)) {
+        if (!Modifier.isFinal(field.modifiers) && field.type.isInstance(replacement)) {
             field.set(this, replacement)
         } else {
             @Suppress("UNCHECKED_CAST")

@@ -110,7 +110,7 @@ class ArrowsCaptureModule : XposedModule() {
         healthy = false
         reportGeneration++
         runCatching {
-                runtime?.prefs?.unregisterOnSharedPreferenceChangeListener(listener)
+                runCatching { runtime?.prefs?.unregisterOnSharedPreferenceChangeListener(listener) }
                 runtime = null
                 val prefs = getRemotePreferences(Settings.PREFS_GROUP)
                 val rt = HostRuntime(this, prefs)
