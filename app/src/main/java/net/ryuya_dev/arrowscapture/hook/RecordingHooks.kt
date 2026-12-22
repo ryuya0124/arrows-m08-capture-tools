@@ -187,9 +187,7 @@ class RecordingHooks(private val runtime: HostRuntime) : HostHooks {
             }
             result
         }
-        owner.declaredMethods.filter {
-            it.name in setOf("stopRecording", "onRemoved", "startRecordingIfNeeded", "onConfigurationChanged")
-        }.forEach(runtime::deoptimizeIfSafe)
+        runtime.deoptimizeClassIfSafe(owner)
     }
 
     private fun pinEnabled() = runtime.active() && runtime.value(Option.SINGLE_WINDOW)

@@ -7,6 +7,8 @@ import android.os.Bundle
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
+import dev.ryuya.xposedkit.AutoDeoptSession
+import dev.ryuya.xposedkit.FileDeoptCacheStore
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.HotReloadedParam
 import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
@@ -282,13 +284,27 @@ class ArrowsCaptureModule : XposedModule() {
                 reportLater(target, attempt.state, "blocked")
                 return
             }
-            val hit = cache.read(target.system)
+            // system_server では旧キャッシュの記述子も使わず、既知のシグネチャを反射で解決する。
+            val hit = if (target.system) emptyMap() else cache.read(system = false)
             val bindings = hit ?: if (!permitsWork()) emptyMap() else
                 runCatching { cache.resolveFeaturesBatch(target.system, ::permitsWork) }
                     .onFailure(::warn).getOrDefault(emptyMap())
             val candidates = if (bindings.isEmpty()) listOf(emptyMap()) else listOf(bindings, emptyMap())
             for (candidate in candidates) {
-                val rt = HostRuntime(this, health, ::permitsWork)
+                val deoptSession = if (target.system) null else AutoDeoptSession(
+                    module = this,
+                    loader = target.loader,
+                    moduleInfo = moduleApplicationInfo,
+                    moduleVersion = BuildConfig.VERSION_CODE,
+                    feature = "arrowscapture_sysui",
+                    logTag = Settings.LOG_TAG,
+                    cacheStore = files.guard.parentFile?.let {
+                        FileDeoptCacheStore(it, "deopt_cache_systemui.properties")
+                    },
+                    onDiagnostic = { tag, msg -> log(Log.INFO, tag, "deopt: $msg") },
+                    onError = { msg, err -> log(Log.WARN, Settings.LOG_TAG, "deopt: $msg", err) },
+                )
+                val rt = HostRuntime(this, health, ::permitsWork, deoptSession)
                 val feature = runCatching {
                     rt.updateOptions(preferences)
                     val instance = if (target.system) RecordingHooks(rt) else AudioHooks(rt)
@@ -302,6 +318,9 @@ class ArrowsCaptureModule : XposedModule() {
                 hooks = feature
                 runtime = rt
                 rt.activate()
+                if (!target.system) {
+                    runCatching { currentContext()?.let { rt.scheduleCallGraph(it) } }.onFailure(::warn)
+                }
                 val source = if (candidate.isEmpty()) "reflection" else if (hit == null) "scan" else "cache"
                 reportLater(target, attempt.state, source)
                 if (target.system) ensureBridgeRegistered(rt)

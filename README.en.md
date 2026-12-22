@@ -20,7 +20,7 @@ In the stock app recording dialog, select internal audio or microphone plus inte
 
 1. On an M08 running Vector with libxposed API 102, run `scripts/safe-install.sh -s <serial> <signed-apk>`. The check requires root access on the device.
 2. Enable arrows Capture Tools for the system framework (`system`) and `com.android.systemui`. Reboot after first activation.
-3. Open the app and tap **Refresh status**. Check both host PIDs, crash protection, and DexKit status. Once the initial scan finishes, start the stock recorder from Quick Settings.
+3. Open the app and tap **Refresh status**. Check both host PIDs and their crash protection status. The expected result for system_server is **Reflection**. Once SystemUI finishes initializing, start the stock recorder from Quick Settings.
 
 Stop recording and close the recording dialog before upgrading. Use the same script for updates. Automatic reload is disabled. **Refresh status** only runs diagnostics. Use **Check and reload pending updates** to retry pending processes.
 
@@ -34,11 +34,12 @@ The module adapts rotation correction, window locking, and playback selection fr
 
 - In system_server, only SystemUI-owned recording mirrors are adjusted. The stock SurfaceControl transaction transforms all mirrors, including overlays. Window locking uses a single main window and hides it while the frame is empty during layout. No frame copies to the CPU or video re-encoding are required.
 - In SystemUI, the launch token and task ID identify a one-use audio choice for up to 60 seconds. For app-only playback, a permission-protected request verifies the active projection owner and resolves the target UID. The UID filter is applied while building playback capture.
-- SystemUI reads the `arrows_capture_tools` RemotePreferences group and sends settings to system_server via a permission-protected broadcast. Recording hooks register after the first settings update. DexKit scans services.jar and SystemUI.apk in the background in their respective processes. Each host stores its resolution cache and crash guard in device-protected storage. A valid cache skips scanning. Known signatures provide a fallback if scanning fails.
+- SystemUI reads the `arrows_capture_tools` RemotePreferences group and sends settings to system_server via a permission-protected broadcast. Recording hooks register after the first settings update. Each host keeps its own crash guard in device-protected storage.
+- system_server uses reflection alone to resolve hooks and deoptimize methods and constructors in `ContentRecorder`. Only SystemUI uses DexKit. It caches hook targets and their callers separately and falls back to known signatures if target resolution fails.
 
 ## Limitations
 
-- The R8-optimized signed release APK has been verified for installation and settings UI launch on an M08 device, and all 12 DexKit bindings plus cache restoration have been verified against M08's `services.jar` and `SystemUI.apk`. End-to-end recording, live preference changes, and hot reload after enabling the module in Vector have not been tested yet. Private interfaces may change with firmware updates.
+- Previous checks covered installation and settings UI launch of an R8-optimized signed release on an M08, plus resolution and cache restoration of all 12 legacy DexKit bindings using the M08's `services.jar` and `SystemUI.apk`. Recording, live preference changes, and hot reload with the updated hooks have not been tested on a device. Private interfaces may change with firmware updates.
 - Different aspect ratios can leave margins to preserve the full image. If the locked activity exits, the recording can remain blank. Disabling the lock or the master switch during a locked recording stops it to avoid widening the capture area.
 - Audio scope is fixed at recording start. App-only recording fails to start if the UID cannot be verified. Apps sharing a UID cannot be separated.
 - System restrictions on protected screenshots and recordings, call and VoIP audio, and apps that opt out of playback capture remain in effect.

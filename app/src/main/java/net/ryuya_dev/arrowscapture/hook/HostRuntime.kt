@@ -1,9 +1,14 @@
 package net.ryuya_dev.arrowscapture.hook
 
+import android.content.Context
 import android.os.Bundle
 import android.util.Log
+import dev.ryuya.xposedkit.AutoDeoptSession
+import dev.ryuya.xposedkit.InlineDeoptimizer
 import io.github.libxposed.api.XposedInterface
 import java.lang.reflect.Executable
+import java.lang.reflect.Method
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import net.ryuya_dev.arrowscapture.Option
 import net.ryuya_dev.arrowscapture.Settings
@@ -35,8 +40,14 @@ class HostRuntime internal constructor(
     val api: XposedInterface,
     private val health: RuntimeHealthGuard,
     private val permitsWork: () -> Boolean,
+    private val deoptSession: AutoDeoptSession? = null,
 ) {
+    // 作業可否の判定を末尾のラムダ式で渡す呼び出しにも対応する。
+    internal constructor(api: XposedInterface, health: RuntimeHealthGuard, permitsWork: () -> Boolean) :
+        this(api, health, permitsWork, null)
+
     private val handles = mutableListOf<XposedInterface.HookHandle>()
+    private val attemptedDeopt = ConcurrentHashMap.newKeySet<Executable>()
     private val gate = CallbackGate()
     @Volatile private var options = 0
     @Volatile var ready = false
@@ -55,8 +66,35 @@ class HostRuntime internal constructor(
     fun available() = ready && !health.tripped
     fun active() = available() && value(Option.ENABLED)
 
+    private fun recordAndDeoptimizeLayer1(target: Executable) {
+        if (target is Method) deoptSession?.record(target)
+        val owner = target.declaringClass
+        if (isFrameworkClass(owner)) deoptimizeIfSafe(target) else deoptimizeClassIfSafe(owner)
+    }
+
+    private fun isFrameworkClass(type: Class<*>) =
+        type.name.startsWith("android.") || type.name.startsWith("java.") || type.name.startsWith("javax.")
+
+    internal fun deoptimizeClassIfSafe(owner: Class<*>) {
+        if (!permitsWork()) return
+        deoptSession?.deoptimizeClassesSync(owner) ?: InlineDeoptimizer.deoptimizeClasses(
+            api, owner, attempted = attemptedDeopt, onError = { _, err -> warn(err) },
+        )
+    }
+
     internal fun deoptimizeIfSafe(target: Executable) {
-        if (permitsWork()) runCatching { api.deoptimize(target) }.onFailure(::warn)
+        if (!permitsWork()) return
+        deoptSession?.deoptimizeSync(listOf(target)) ?: InlineDeoptimizer.deoptimizeExecutables(
+            api, listOf(target), attempted = attemptedDeopt, onError = { _, err -> warn(err) },
+        )
+    }
+
+    internal fun scheduleCallGraph(context: Context) {
+        if (permitsWork()) deoptSession?.scheduleCallGraph(context)
+    }
+
+    internal fun retireDeopt() {
+        deoptSession?.retire()
     }
 
     fun activate() {
@@ -66,6 +104,7 @@ class HostRuntime internal constructor(
     fun retireIfIdle(idle: () -> Boolean): Boolean {
         if (!gate.retireIfIdle(idle)) return false
         ready = false
+        retireDeopt()
         return true
     }
 
@@ -98,10 +137,12 @@ class HostRuntime internal constructor(
                 gate.leave()
             }
         }
+        recordAndDeoptimizeLayer1(target)
     }
 
     fun rollback() {
         ready = false
+        retireDeopt()
         handles.forEach { runCatching { it.unhook() }.onFailure(::warn) }
         handles.clear()
     }

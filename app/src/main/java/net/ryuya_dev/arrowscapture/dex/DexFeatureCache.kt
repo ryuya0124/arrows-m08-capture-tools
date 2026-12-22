@@ -38,6 +38,8 @@ class DexFeatureCache(
     }
 
     fun resolveFeaturesBatch(system: Boolean, permitsWork: () -> Boolean): Map<String, String> {
+        // system_server ではネイティブライブラリを読み込まない。
+        if (system) return emptyMap()
         val result = try {
             // 負荷による中断を解析失敗として保存しない。
             if (!permitsWork()) return emptyMap()
@@ -46,7 +48,7 @@ class DexFeatureCache(
             DexKitBridge.create(apk).use { bridge ->
                 if (!permitsWork()) return emptyMap()
                 bridge.setThreadNum(2)
-                if (system) CaptureBindings.framework(bridge) else CaptureBindings.systemUi(bridge)
+                CaptureBindings.systemUi(bridge)
             }
         } catch (error: Throwable) {
             rejectBindings()
