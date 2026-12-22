@@ -25,8 +25,8 @@ android {
         applicationId = "net.ryuya_dev.arrowscapture"
         minSdk = 35
         targetSdk = 36
-        versionCode = 4
-        versionName = "1.0.0"
+        versionCode = 5
+        versionName = "1.0.1"
 
         ndk {
             // M08 (MT6897) は 64bit arm64-v8a 専用のため不要 ABI を除外して APK を軽量化
