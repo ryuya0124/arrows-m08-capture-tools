@@ -8,6 +8,7 @@ import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.os.Bundle
 import android.os.Process
+import java.util.concurrent.atomic.AtomicBoolean
 import net.ryuya_dev.arrowscapture.Option
 import net.ryuya_dev.arrowscapture.Settings
 import net.ryuya_dev.arrowscapture.guard.GuardReport
@@ -26,14 +27,19 @@ internal class HostChannel(
         const val PERMISSION = "android.permission.MANAGE_MEDIA_PROJECTION"
     }
 
+    private val registered = AtomicBoolean(false)
+
     fun register() {
         val filter = if (system) IntentFilter(UPDATE) else IntentFilter(REQUEST).apply {
             addAction(REPORT)
         }
         context.registerReceiver(this, filter, PERMISSION, null, Context.RECEIVER_EXPORTED)
+        registered.set(true)
     }
 
-    fun close() = context.unregisterReceiver(this)
+    fun close() {
+        if (registered.compareAndSet(true, false)) context.unregisterReceiver(this)
+    }
 
     override fun onReceive(context: Context, intent: Intent) {
         // 送信側にも受信側にも特権を要求し、メインループでは処理を予約するだけにする。
@@ -65,10 +71,19 @@ internal class HostChannel(
 }
 
 internal fun SharedPreferences.snapshot() = Bundle().also { data ->
+    snapshot(data::putBoolean, data::putLong, data::putString)
+}
+
+/** 設定の型が壊れていても、読み取れない項目だけを既定値に戻す。 */
+internal inline fun SharedPreferences.snapshot(
+    putBoolean: (String, Boolean) -> Unit,
+    putLong: (String, Long) -> Unit,
+    putString: (String, String?) -> Unit,
+) {
     for (option in Option.entries) {
-        data.putBoolean(option.key, runCatching { getBoolean(option.key, option.initial) }
+        putBoolean(option.key, runCatching { getBoolean(option.key, option.initial) }
             .getOrElse { fallbackFor(option) })
     }
-    data.putLong(Settings.RESET, getLong(Settings.RESET, 0L))
-    data.putString(VectorSafetyGate.KEY, getString(VectorSafetyGate.KEY, null))
+    putLong(Settings.RESET, runCatching { getLong(Settings.RESET, 0L) }.getOrDefault(0L))
+    putString(VectorSafetyGate.KEY, runCatching { getString(VectorSafetyGate.KEY, null) }.getOrDefault(null))
 }

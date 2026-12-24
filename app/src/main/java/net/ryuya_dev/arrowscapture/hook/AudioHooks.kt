@@ -8,6 +8,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
 import android.view.View
+import android.view.ViewGroup
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.CompoundButton
@@ -54,9 +55,10 @@ class AudioHooks(private val runtime: HostRuntime) : HostHooks {
     private class RestrictedStart(val recorder: Any, val task: Int)
     private val restricted = ThreadLocal<RestrictedStart?>()
     private val sender = ThreadPoolExecutor(
-        0, 1, 10, TimeUnit.SECONDS, LinkedBlockingQueue(1),
-        { task -> Thread(task, "ArrowsCapture-AudioTarget") },
-    )
+        1, 1, 10, TimeUnit.SECONDS, LinkedBlockingQueue(8),
+    ) { task ->
+        Thread(task, "ArrowsCapture-AudioTarget").apply { isDaemon = true }
+    }.apply { allowCoreThreadTimeOut(true) }
     private val targets = AudioTargetRequest(sender)
     private class AudioFilter(val uid: Int) {
         var applied = false
@@ -235,7 +237,7 @@ class AudioHooks(private val runtime: HostRuntime) : HostHooks {
         fun detach() {
             listeners.forEach { runCatching { it.restore() }.onFailure(runtime::warn) }
             listeners.clear()
-            runCatching { (row.parent as? LinearLayout)?.removeView(row) }.onFailure(runtime::warn)
+            runCatching { (row.parent as? ViewGroup)?.removeView(row) }.onFailure(runtime::warn)
         }
 
         fun refresh(binder: Any) {
@@ -268,7 +270,7 @@ class AudioHooks(private val runtime: HostRuntime) : HostHooks {
             existing.listeners.isNotEmpty() && existing.listeners.all { it.isInstalled() }) {
             existing.refresh(binder)
             if (existing.row.parent === parent) return
-            (existing.row.parent as? LinearLayout)?.removeView(existing.row)
+            (existing.row.parent as? ViewGroup)?.removeView(existing.row)
             insertRow(parent, anchor, existing.row)
             return
         }
@@ -281,7 +283,8 @@ class AudioHooks(private val runtime: HostRuntime) : HostHooks {
             } else false
         }
         val context = source.context
-        val japanese = context.resources.configuration.locales[0].language == "ja"
+        val locales = context.resources.configuration.locales
+        val japanese = !locales.isEmpty && locales[0].language == "ja"
         fun textFor(ja: String, en: String) = if (japanese) ja else en
         val row =
             LinearLayout(context).apply {
@@ -322,7 +325,6 @@ class AudioHooks(private val runtime: HostRuntime) : HostHooks {
             }
         }
         val original = source.onItemSelectedListener
-        attached += WeakReference(state)
         val wrapper =
             object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(
@@ -367,7 +369,9 @@ class AudioHooks(private val runtime: HostRuntime) : HostHooks {
         }
         try {
             insertRow(parent, anchor, row)
-            dialogs[binder] = WeakReference(state)
+            val reference = WeakReference(state)
+            dialogs[binder] = reference
+            attached += reference
         } catch (error: Throwable) {
             state.detach()
             throw error

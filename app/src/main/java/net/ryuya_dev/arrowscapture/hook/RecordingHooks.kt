@@ -354,7 +354,7 @@ class RecordingHooks(private val runtime: HostRuntime) : HostHooks {
     private fun prepareMirror(recorder: Any, session: Session, target: SurfaceControl) {
         if (session.requested === target) return
         session.requested = target
-        check(session.handler.post {
+        val posted = session.handler.post {
             runtime.runIfCurrent(cleanup = true) {
                 fun valid() = session.requested === target && !session.stopping &&
                     current(recorder, session) && pinEnabled()
@@ -382,7 +382,11 @@ class RecordingHooks(private val runtime: HostRuntime) : HostHooks {
                     }
                 }
             }
-        })
+        }
+        if (!posted) {
+            session.requested = null
+            throw IllegalStateException("録画ミラーの生成を予約できませんでした")
+        }
     }
 
     private fun allMirrors(

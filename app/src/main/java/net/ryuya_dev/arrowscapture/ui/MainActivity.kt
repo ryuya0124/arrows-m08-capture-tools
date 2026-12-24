@@ -41,6 +41,7 @@ class MainActivity : AppCompatActivity() {
     private val checking get() = pending != null
     private var settingsAvailable = false
     private var started = false
+    private var sessionId = 0
     private var revision = 0
     private var inspectedService: XposedService? = null
     private var binding = false
@@ -53,6 +54,7 @@ class MainActivity : AppCompatActivity() {
     }
     private val changed =
         SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+            if (!started) return@OnSharedPreferenceChangeListener
             list.removeCallbacks(refresh)
             list.postDelayed(refresh, 100)
         }
@@ -122,6 +124,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         started = false
+        sessionId++
         revision++
         pending = null
         settingsAvailable = false
@@ -245,7 +248,7 @@ class MainActivity : AppCompatActivity() {
                 VectorServiceHolder.inspectAndReload(context, action == DiagnosticAction.RELOAD)
             }.getOrDefault(VectorInspection.unknown)
             runOnUiThread {
-                if (!started || ticket != revision) return@runOnUiThread
+                if (!started || isFinishing || isDestroyed || ticket != revision) return@runOnUiThread
                 inspection = result
                 if (action == DiagnosticAction.RESET && result.isFresh(android.os.SystemClock.elapsedRealtime()) &&
                     service != null && service === VectorServiceHolder.getService()) {
@@ -260,9 +263,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun save(resetTicket: Int? = null, change: SharedPreferences.Editor.() -> Unit) {
-        if (inspection.state == VectorSafetyState.CONTAMINATED) return
-        val service = VectorServiceHolder.getService()
         val resetGuard = resetTicket != null
+        if (inspection.state == VectorSafetyState.CONTAMINATED) {
+            if (resetGuard && resetTicket == revision) {
+                pending = null
+                controls()
+            }
+            return
+        }
+        val currentSession = sessionId
+        val service = VectorServiceHolder.getService()
         VectorDiagnostics.submit {
             val saved = runCatching {
                 check(VectorDiagnostics.canSave(resetGuard))
@@ -270,15 +280,16 @@ class MainActivity : AppCompatActivity() {
                 service.getRemotePreferences(Settings.PREFS_GROUP).edit().apply(change).commit()
             }.getOrDefault(false)
             runOnUiThread {
-                if (!started) return@runOnUiThread
+                if (!started || isFinishing || isDestroyed || currentSession != sessionId) return@runOnUiThread
                 if (resetGuard) {
                     if (resetTicket != revision) return@runOnUiThread
                     pending = null
                     controls()
                 }
-                if (!saved || resetGuard) Snackbar.make(list,
-                    if (saved) R.string.reset_sent else R.string.save_failed, Snackbar.LENGTH_LONG
-                ).show()
+                if (list.isAttachedToWindow && (!saved || resetGuard)) {
+                    val message = if (saved) R.string.reset_sent else R.string.save_failed
+                    Snackbar.make(list, message, Snackbar.LENGTH_LONG).show()
+                }
                 refreshSettings()
             }
         }
@@ -293,7 +304,8 @@ class MainActivity : AppCompatActivity() {
                 .getOrNull()
             val running = runCatching { service?.runningTargets?.toList() }.getOrNull().orEmpty()
             runOnUiThread {
-                if (started && revision == ticket) render(service, running, values)
+                if (!started || isFinishing || isDestroyed || ticket != revision) return@runOnUiThread
+                render(service, running, values)
             }
         }
     }

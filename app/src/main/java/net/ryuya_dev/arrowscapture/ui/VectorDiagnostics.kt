@@ -109,10 +109,13 @@ internal object VectorDiagnostics {
             val remaining = (timeout - (System.nanoTime() - start)).coerceAtLeast(0)
             check(process.waitFor(remaining, TimeUnit.NANOSECONDS))
             return process.exitValue() to text
+        } catch (error: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw error
         } finally {
             process.destroyForcibly()
             output.cancel(true)
-            process.inputStream.close()
+            runCatching { process.inputStream.close() }
         }
     }
 }

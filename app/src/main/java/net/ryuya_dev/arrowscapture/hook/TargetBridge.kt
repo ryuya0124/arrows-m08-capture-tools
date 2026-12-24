@@ -24,12 +24,12 @@ class TargetBridge(
 
     @Volatile private var closed = false
     private var registered = false
-    private lateinit var handler: Handler
+    @Volatile private var handler: Handler? = null
     private val targets = AudioTargetCache()
 
     /** 録画側のロック内では予約だけを行い、確定後のセッションを専用スレッドで読む。 */
     internal fun sessionChanged() {
-        if (!closed) handler.post {
+        if (!closed) handler?.post {
             if (!closed) runCatching { currentTarget() }.onFailure(runtime::warn)
         }
     }
@@ -40,8 +40,6 @@ class TargetBridge(
         try {
             worker.start()
             handler = Handler(worker.looper)
-            // 登録途中で例外になった場合も解除を試みる。
-            registered = true
             context.registerReceiver(
                 this,
                 IntentFilter(ACTION),
@@ -49,6 +47,7 @@ class TargetBridge(
                 handler,
                 Context.RECEIVER_EXPORTED,
             )
+            registered = true
             recording.targetBridge = this
         } catch (error: Throwable) {
             close()
@@ -65,6 +64,7 @@ class TargetBridge(
             if (registered) runCatching { context.unregisterReceiver(this) }.onFailure(runtime::warn)
         } finally {
             registered = false
+            handler = null
             runCatching { worker.quitSafely() }.onFailure(runtime::warn)
         }
     }

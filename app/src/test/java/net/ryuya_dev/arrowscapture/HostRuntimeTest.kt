@@ -1,9 +1,6 @@
 package net.ryuya_dev.arrowscapture
 
 import dev.ryuya.xposedkit.AutoDeoptSession
-import io.github.libxposed.api.XposedInterface
-import java.lang.reflect.Executable
-import java.lang.reflect.Proxy
 import net.ryuya_dev.arrowscapture.guard.RuntimeHealthGuard
 import net.ryuya_dev.arrowscapture.hook.HostRuntime
 import net.ryuya_dev.arrowscapture.hook.fallbackFor
@@ -18,22 +15,9 @@ class HostRuntimeTest {
         external fun stop()
     }
 
-    private val deoptimized = mutableListOf<Executable>()
-    private val api = Proxy.newProxyInstance(
-        XposedInterface::class.java.classLoader,
-        arrayOf(
-            XposedInterface::class.java,
-            XposedInterface.HookBuilder::class.java,
-            XposedInterface.HookHandle::class.java,
-        ),
-    ) { proxy, method, args ->
-        when (method.name) {
-            "hook", "intercept" -> proxy
-            "deoptimize" -> deoptimized.add(args!!.single() as Executable)
-            "unhook" -> null
-            else -> error("想定外の呼び出しです: ${method.name}")
-        }
-    } as XposedInterface
+    private val host = HookTestHost()
+    private val deoptimized = host.deoptimized
+    private val api = host.api
 
     @Test
     fun systemServerHookDeoptimizesEachConcreteExecutableOnce() {
@@ -96,6 +80,53 @@ class HostRuntimeTest {
         runtime.rollback()
         session.record(Recorder::class.java.getDeclaredMethod("prepare"))
         assertEquals(1, session.recordedMethodCount)
+    }
+
+    @Test
+    fun rollbackReleasesHooksAndCleanupsInReverseOrderAfterPartialInstallation() {
+        var failDeoptimization = false
+        val runtime = HostRuntime(api, RuntimeHealthGuard()) {
+            check(!failDeoptimization) { "登録後の最適化解除に失敗" }
+            false
+        }
+        val owner = Recorder::class.java
+        runtime.addCleanup { host.releases += "first" }
+        runtime.hook(owner.getDeclaredMethod("start")) { it.proceed() }
+        runtime.addCleanup { host.releases += "second" }
+        failDeoptimization = true
+        assertThrows(IllegalStateException::class.java) {
+            runtime.hook(owner.getDeclaredMethod("prepare")) { it.proceed() }
+        }
+        assertTrue(host.releases.isEmpty())
+        runtime.rollback()
+        runtime.rollback()
+        assertFalse(runtime.ready)
+        assertEquals(listOf("unhook:prepare", "second", "unhook:start", "first"), host.releases)
+    }
+
+    @Test
+    fun emergencyStopProtectsActiveHooksUntilRetirement() {
+        val health = RuntimeHealthGuard()
+        val runtime = HostRuntime(api, health) { false }
+        val owner = Recorder::class.java
+        runtime.hook(owner.getDeclaredMethod("start"), onStop = { "protected" }) { "active" }
+        runtime.hook(owner.getDeclaredMethod("prepare")) { "active" }
+        assertEquals("original", host.invoke())
+        runtime.activate()
+        assertEquals("active", host.invoke())
+        health.emergencyStop()
+        assertEquals("protected", host.invoke())
+        assertEquals("original", host.invoke(1))
+        var cleanups = 0
+        runtime.runIfCurrent { fail("停止中に通常処理が実行されました") }
+        runtime.runIfCurrent(cleanup = true) {
+            assertFalse(runtime.retireIfIdle { true })
+            cleanups++
+        }
+        assertEquals(1, cleanups)
+        assertTrue(runtime.retireIfIdle { true })
+        assertEquals("original", host.invoke())
+        runtime.runIfCurrent(cleanup = true) { fail("退避後に後処理が実行されました") }
     }
 
     @Test

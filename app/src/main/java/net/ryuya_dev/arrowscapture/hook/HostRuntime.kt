@@ -4,36 +4,17 @@ import android.content.Context
 import android.os.Bundle
 import android.util.Log
 import dev.ryuya.xposedkit.AutoDeoptSession
+import dev.ryuya.xposedkit.CancelHandle
+import dev.ryuya.xposedkit.HookTransaction
+import dev.ryuya.xposedkit.HotReloadGate
 import dev.ryuya.xposedkit.InlineDeoptimizer
 import io.github.libxposed.api.XposedInterface
 import java.lang.reflect.Executable
 import java.lang.reflect.Method
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicLong
 import net.ryuya_dev.arrowscapture.Option
 import net.ryuya_dev.arrowscapture.Settings
 import net.ryuya_dev.arrowscapture.guard.RuntimeHealthGuard
-
-/** 下位の実行数と上位の通過回数を一度に検査し、判定中に完了した処理も見逃さない。 */
-internal class CallbackGate {
-    private val state = AtomicLong()
-
-    fun enter(): Boolean {
-        if (state.getAndIncrement() >= 0) return true
-        state.decrementAndGet()
-        return false
-    }
-
-    fun leave() {
-        state.addAndGet((1L shl 24) - 1)
-    }
-
-    fun retireIfIdle(idle: () -> Boolean): Boolean {
-        val before = state.get()
-        if (before < 0 || before and 0xffffffL != 0L || !idle()) return false
-        return state.compareAndSet(before, Long.MIN_VALUE)
-    }
-}
 
 /** 設定の読み取りは初期化スレッドだけで行う。登録をやり直す場合も世代は再利用しない。 */
 class HostRuntime internal constructor(
@@ -46,12 +27,21 @@ class HostRuntime internal constructor(
     internal constructor(api: XposedInterface, health: RuntimeHealthGuard, permitsWork: () -> Boolean) :
         this(api, health, permitsWork, null)
 
-    private val handles = mutableListOf<XposedInterface.HookHandle>()
+    private object NotIdle : RuntimeException(null, null, false, false)
+
+    private val gate = HotReloadGate(onError = ::warn).apply { track() }
+    private val transaction = HookTransaction(onError = ::warn)
     private val attemptedDeopt = ConcurrentHashMap.newKeySet<Executable>()
-    private val gate = CallbackGate()
     @Volatile private var options = 0
     @Volatile var ready = false
         private set
+
+    init {
+        deoptSession?.let { session -> gate.addRetireAction { session.retire() } }
+    }
+
+    internal fun addCleanup(handle: CancelHandle): CancelHandle = transaction.addCleanup(handle)
+    internal fun addRetireAction(handle: CancelHandle): CancelHandle = gate.addRetireAction(handle)
 
     fun updateOptions(prefs: Bundle) {
         var bits = 0
@@ -98,22 +88,29 @@ class HostRuntime internal constructor(
     }
 
     fun activate() {
+        transaction.commit()
         ready = true
     }
 
-    fun retireIfIdle(idle: () -> Boolean): Boolean {
-        if (!gate.retireIfIdle(idle)) return false
-        ready = false
-        retireDeopt()
-        return true
+    // 末尾のラムダ式だけを渡した場合は、従来どおりアイドル判定として扱う。
+    fun retireIfIdle(idle: () -> Boolean): Boolean = retireIfIdle(idle, {})
+
+    fun retireIfIdle(idle: () -> Boolean, onRetire: () -> Unit = {}): Boolean {
+        return try {
+            gate.tryRetire {
+                if (!idle()) throw NotIdle
+                onRetire()
+                ready = false
+            }
+        } catch (_: NotIdle) {
+            false
+        }
     }
 
     fun runIfCurrent(cleanup: Boolean = false, action: () -> Unit) {
-        if (!ready || (!cleanup && health.tripped) || !gate.enter()) return
-        try {
+        if (!ready || (!cleanup && health.tripped)) return
+        gate.runOrBypass(bypass = {}) {
             if (ready && (cleanup || !health.tripped)) action()
-        } finally {
-            gate.leave()
         }
     }
 
@@ -125,29 +122,28 @@ class HostRuntime internal constructor(
     ) {
         val builder = api.hook(target)
         if (strict) builder.setExceptionMode(XposedInterface.ExceptionMode.PASSTHROUGH)
-        handles += builder.intercept { chain ->
-            if (!ready || (health.tripped && onStop == null) || !gate.enter())
-                return@intercept chain.proceed()
-            try {
+        val handle = builder.intercept { chain ->
+            if (!ready || (health.tripped && onStop == null)) return@intercept chain.proceed()
+            gate.invoke(chain) {
                 if (!ready) chain.proceed()
                 else if (health.tripped) {
                     if (onStop == null) chain.proceed() else onStop.intercept(chain)
                 } else callback.intercept(chain)
-            } finally {
-                gate.leave()
             }
         }
+        transaction.addHook(handle)
         recordAndDeoptimizeLayer1(target)
     }
 
     fun rollback() {
         ready = false
         retireDeopt()
-        handles.forEach { runCatching { it.unhook() }.onFailure(::warn) }
-        handles.clear()
+        transaction.rollback()
     }
 
-    fun warn(error: Throwable) = Log.w(Settings.LOG_TAG, "録画機能の処理に失敗しました", error)
+    fun warn(error: Throwable) {
+        Log.w(Settings.LOG_TAG, "録画機能の処理に失敗しました", error)
+    }
 }
 
 internal fun fallbackFor(option: Option) = if (option == Option.ENABLED) false else option.initial

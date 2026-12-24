@@ -24,6 +24,8 @@ class DexFeatureCache(
     private val results = FeatureResults(file, "2|${BuildConfig.VERSION_CODE}|$signature")
 
     companion object {
+        @Volatile private var nativeLoaded = false
+
         fun validBindings(system: Boolean, bindings: Map<String, String>): Boolean {
             val keys = if (system) CaptureBindings.FRAMEWORK_KEYS else CaptureBindings.SYSTEM_UI_KEYS
             return keys.all { !bindings[it].isNullOrBlank() }
@@ -64,11 +66,16 @@ class DexFeatureCache(
     }
 
     private fun ensureNativeLoaded() {
-        val extracted = module.nativeLibraryDir?.let { File(it, "libdexkit.so") }
-        if (extracted?.isFile == true && runCatching { System.load(extracted.path) }.isSuccess)
-            return
-        val embedded = "${module.sourceDir}!/lib/arm64-v8a/libdexkit.so"
-        if (runCatching { System.load(embedded) }.isFailure) System.loadLibrary("dexkit")
+        if (nativeLoaded) return
+        synchronized(Companion) {
+            if (nativeLoaded) return
+            val extracted = module.nativeLibraryDir?.let { File(it, "libdexkit.so") }
+            if (extracted?.isFile != true || runCatching { System.load(extracted.path) }.isFailure) {
+                val embedded = "${module.sourceDir}!/lib/arm64-v8a/libdexkit.so"
+                if (runCatching { System.load(embedded) }.isFailure) System.loadLibrary("dexkit")
+            }
+            nativeLoaded = true
+        }
     }
 }
 
