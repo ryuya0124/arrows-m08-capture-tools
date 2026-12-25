@@ -46,6 +46,7 @@ class GuardStatusProvider : ContentProvider() {
                 .putBoolean("$host.blocked", report.blocked)
                 .putString("$host.source", report.source)
                 .putLong("$host.epoch", report.epoch)
+                .putBoolean("$host.audioUnavailable", report.audioUnavailable)
                 .apply()
             return Bundle.EMPTY
         } finally {

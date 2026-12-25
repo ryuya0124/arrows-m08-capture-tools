@@ -1,9 +1,6 @@
 <resources>
     <string name="app_name">arrows Capture Tools</string>
     <string name="module_description">Customize the stock screen recorder on arrows Alpha.</string>
-    <string name="audio_scope">Playback audio</string>
-    <string name="audio_target">Selected app only</string>
-    <string name="audio_device">Entire device</string>
     <string name="connected">Connected to Vector</string>
     <string name="disconnected">Vector disconnected</string>
     <string name="no_settings">Vector settings unavailable</string>
@@ -32,6 +29,7 @@
     <string name="reloading">Reloading</string>
     <string name="stale">Update pending</string>
     <string name="failed">Initialization failed</string>
+    <string name="audio_unavailable">Selected-app audio is unavailable on this system.</string>
     <string name="blocked">Blocked</string>
     <string name="checking">Checking startup</string>
     <string name="healthy">Healthy</string>
@@ -41,7 +39,7 @@
     <string name="unavailable">Unavailable</string>
     <string name="diagnostic">%1$s · %2$s (strikes %3$d) · %4$s</string>
     <string name="reset_sent">Reset requested.</string>
-    <string name="reload">Check and reload pending updates</string>
+    <string name="reload">Check and reload pending or failed processes</string>
     <string name="vector_checking">Checking Vector dex2oat…</string>
     <string name="vector_healthy">Vector dex2oat is healthy (HEALTHY)</string>
     <string name="vector_contaminated">Vector dex2oat is contaminated. Do not update APKs, compile, or reload. Fully reboot the device.</string>

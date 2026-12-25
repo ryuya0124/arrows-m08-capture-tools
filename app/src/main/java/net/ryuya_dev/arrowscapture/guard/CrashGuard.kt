@@ -127,6 +127,18 @@ object CrashGuard {
                 .also { data.save(it.state) }
         }
 
+    /** 稼働中のリセットでは新たな試行を作らず、今回の起動確認だけを残す。 */
+    internal fun resetActive(file: File, attempt: State, epoch: Long): State? =
+        HostFiles.update(file) { data ->
+            val current = data.state()
+            if (attempt.attemptId.isEmpty() || current.attemptId != attempt.attemptId ||
+                current.status !in setOf("pending", "healthy") || epoch <= current.resetEpoch)
+                return@update null
+            current.copy(
+                resetEpoch = epoch, strikes = if (current.counted) 1 else 0, disabled = false,
+            ).also { data.save(it) }
+        }
+
     fun markHealthy(file: File, attempt: State) = finish(file, attempt, true)
 
     /** 解決失敗は今回の仮加算だけを戻し、過去の異常終了は消さない。 */

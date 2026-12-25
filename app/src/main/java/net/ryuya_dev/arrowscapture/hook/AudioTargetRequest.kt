@@ -29,26 +29,67 @@ internal class AudioTargetCache {
     }
 }
 
-/** 送信も待ち時間に含める。応答は呼び出し元のメッセージ処理を必要としない。 */
-internal class AudioTargetRequest(private val worker: Executor, private val timeoutMs: Long = 900) {
-    fun request(send: ((Int?) -> Unit) -> Unit): Int {
+/** １回の録画開始にだけ紐付け、仮想ディスプレイの生成から応答までを同じ期限で扱う。 */
+internal class AudioTargetRequest(
+    private val worker: Executor,
+    timeoutMs: Long = 900,
+    private val clockNanos: () -> Long = System::nanoTime,
+) {
+    private val timeoutNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+    private class Pending(val id: RecordingId?, val started: Long) {
         val reply = CompletableFuture<Int?>()
-        val uid = try {
+    }
+    private var pending: Pending? = null
+
+    fun prefetch(id: RecordingId, send: ((Int?) -> Unit) -> Unit) {
+        if (pending?.id == id) return
+        cancel()
+        pending = dispatch(id, send)
+    }
+
+    fun cancel() {
+        pending?.reply?.cancel(false)
+        pending = null
+    }
+
+    private fun dispatch(id: RecordingId?, send: ((Int?) -> Unit) -> Unit): Pending {
+        val task = Pending(id, clockNanos())
+        try {
             worker.execute {
-                if (!reply.isDone) {
+                if (!task.reply.isDone) {
                     try {
-                        send { reply.complete(it) }
+                        send { task.reply.complete(it) }
                     } catch (error: Throwable) {
-                        reply.completeExceptionally(error)
+                        task.reply.completeExceptionally(error)
                     }
                 }
             }
-            reply.get(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (error: RuntimeException) {
+            task.reply.completeExceptionally(error)
+        }
+        return task
+    }
+
+    fun request(id: RecordingId? = null, send: ((Int?) -> Unit) -> Unit): Int {
+        val early = pending
+        pending = null
+        // 生成直後にまだ対象が未確定なら、録音時の実際のディスプレイで再照合する。
+        val task = if (early != null && early.id == id &&
+            clockNanos() - early.started < timeoutNanos &&
+            (!early.reply.isDone || !early.reply.isCompletedExceptionally && early.reply.getNow(null) != null)
+        ) early else {
+            early?.reply?.cancel(false)
+            dispatch(id, send)
+        }
+        val uid = try {
+            val remaining = timeoutNanos - (clockNanos() - task.started)
+            if (remaining <= 0) throw java.util.concurrent.TimeoutException()
+            task.reply.get(remaining, TimeUnit.NANOSECONDS)
         } catch (error: Exception) {
             if (error is InterruptedException) Thread.currentThread().interrupt()
             throw IOException("録音対象を確認できませんでした", error)
         } finally {
-            reply.cancel(false)
+            task.reply.cancel(false)
         }
         return uid?.takeIf { it >= 0 } ?: throw IOException("録画対象のアプリを確認できませんでした")
     }

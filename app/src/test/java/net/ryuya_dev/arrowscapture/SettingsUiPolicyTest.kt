@@ -1,5 +1,6 @@
 package net.ryuya_dev.arrowscapture
 
+import net.ryuya_dev.arrowscapture.ui.ConfirmedSettings
 import net.ryuya_dev.arrowscapture.guard.GuardReport
 import net.ryuya_dev.arrowscapture.ui.DiagnosticAction
 import net.ryuya_dev.arrowscapture.ui.SettingsUiPolicy
@@ -31,12 +32,12 @@ class SettingsUiPolicyTest {
     }
 
     @Test
-    fun onlyPressedButtonChangesDuringInspection() {
+    fun everyButtonIsDisabledDuringManualAndAutomaticInspection() {
         val buttons = listOf(DiagnosticAction.REFRESH, DiagnosticAction.RELOAD, DiagnosticAction.RESET)
-        for (pending in buttons) {
+        for (pending in DiagnosticAction.entries) {
             for (button in buttons) {
-                assertEquals(button != pending,
-                    SettingsUiPolicy.buttonEnabled(button, pending, true, true))
+                assertFalse(SettingsUiPolicy.buttonEnabled(button, pending, true, true))
+                assertTrue(SettingsUiPolicy.buttonEnabled(button, null, true, true))
             }
         }
         assertFalse(SettingsUiPolicy.buttonEnabled(DiagnosticAction.RESET, null, true, false))
@@ -72,5 +73,37 @@ class SettingsUiPolicyTest {
         assertNotNull(SettingsUiPolicy.currentReport(ui, "systemui", 19414, 1, 1L))
         assertNull(SettingsUiPolicy.currentReport(ui - "systemui.version", "systemui", 19414, 1, 1L))
         assertNull(SettingsUiPolicy.currentReport(stored - "system.blocked", "system", 19414, 1, 1L))
+    }
+
+    @Test
+    fun failedCommitRestoresConfirmedOptionsAndIgnoresPoisonedCacheUntilReconnect() {
+        val snapshots = ConfirmedSettings()
+        val service = Any()
+        val values = mutableMapOf<String, Any>(Option.ENABLED.key to false)
+        val initial = snapshots.read(service) { values }
+        values[Option.ENABLED.key] = true
+        assertEquals(initial, snapshots.complete(service, Option.ENABLED, true, false))
+        assertFalse(snapshots.read(service) { error("未保存の値を再読込") }.getValue(Option.ENABLED))
+        snapshots.complete(service, Option.ROTATION, false, true)
+        val updated = snapshots.read(service) { error("別の設定の保存後も再読込しない") }
+        assertFalse(updated.getValue(Option.ROTATION))
+        assertFalse(updated.getValue(Option.ENABLED))
+        val replacement = Any()
+        assertTrue(snapshots.read(replacement) { values }.getValue(Option.ENABLED))
+        assertNull(snapshots.complete(service, Option.ENABLED, false, true))
+    }
+
+    @Test
+    fun retryRequiresMatchingFailedReportAndAudioFailureIsSeparate() {
+        val failed = mapOf("system.pid" to 30, "system.version" to 8, "system.source" to "failed",
+            "system.epoch" to 0L, "system.strikes" to 0, "system.blocked" to false)
+        fun retry(fields: Map<String, *>) = SettingsUiPolicy.retryFailed(fields, "system_server", 30, 8)
+        assertTrue(retry(failed))
+        assertFalse(retry(failed + ("system.pid" to 31)))
+        assertFalse(retry(failed + ("system.version" to 7)))
+        assertFalse(retry(failed + ("system.blocked" to true)))
+        val partial = failed + mapOf("system.source" to "reflection", "system.audioUnavailable" to true)
+        assertFalse(retry(partial))
+        assertTrue(SettingsUiPolicy.currentReport(partial, "system", 30, 8, 8L)!!.audioUnavailable)
     }
 }

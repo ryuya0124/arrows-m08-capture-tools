@@ -19,10 +19,11 @@ internal class RuntimeHealthGuard {
         private set
     @Volatile var pressure = false
         private set
+    val paused get() = tripped || pressure
     private var previousDescriptors: Int? = null
     private var highHeapSamples = 0
     private var recoveryStart: Long? = null
-    val intervalSeconds get() = if (pressure || tripped) 2L else 10L
+    val intervalSeconds get() = if (paused) 2L else 10L
 
     fun emergencyStop() {
         tripped = true

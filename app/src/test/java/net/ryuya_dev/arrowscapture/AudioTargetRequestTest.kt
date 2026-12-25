@@ -83,4 +83,45 @@ class AudioTargetRequestTest {
         val stalled = AudioTargetRequest(Executor { }, 20)
         assertThrows(IOException::class.java) { stalled.request { it(12500) } }
     }
+
+    @Test
+    fun prefetchStartsBeforeConstructionAndCanOnlyBeConsumedOnce() {
+        val request = AudioTargetRequest(Executor { it.run() })
+        var sent = 0
+        request.prefetch(id) { reply ->
+            sent++
+            reply(12500)
+        }
+        assertEquals(1, sent)
+        request.prefetch(id) { error("重複送信") }
+        assertEquals(12500, request.request(id) { error("取得済み") })
+        assertEquals(12501, request.request(id) { it(12501) })
+    }
+
+    @Test
+    fun prefetchNeverCrossesTaskDisplayOrAbortedStart() {
+        val request = AudioTargetRequest(Executor { it.run() })
+        for (other in listOf(id.copy(task = 72), id.copy(display = 30))) {
+            request.prefetch(other) { it(13001) }
+            assertEquals(12500, request.request(id) { it(12500) })
+        }
+        request.prefetch(id) { it(13001) }
+        request.cancel()
+        assertThrows(IOException::class.java) { request.request(id) { it(null) } }
+        request.prefetch(id) { it(null) }
+        assertThrows(IOException::class.java) { request.request(id) { it(null) } }
+    }
+
+    @Test
+    fun expiredOrUnresolvedPrefetchRequiresFreshVerification() {
+        var now = 0L
+        val request = AudioTargetRequest(Executor { it.run() }, 10) { now }
+        request.prefetch(id) { it(13001) }
+        now += TimeUnit.MILLISECONDS.toNanos(10)
+        assertEquals(12500, request.request(id) { it(12500) })
+        request.prefetch(id) { it(null) }
+        assertEquals(12501, request.request(id) { it(12501) })
+        request.prefetch(id) { error("先行送信失敗") }
+        assertThrows(IOException::class.java) { request.request(id) { it(null) } }
+    }
 }

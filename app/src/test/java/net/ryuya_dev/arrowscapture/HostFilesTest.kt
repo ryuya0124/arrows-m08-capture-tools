@@ -1,5 +1,6 @@
 package net.ryuya_dev.arrowscapture
 
+import net.ryuya_dev.arrowscapture.guard.CrashGuard
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -56,5 +57,33 @@ class HostFilesTest {
             }
         }
         assertEquals("original", HostFiles.update(file) { it.getProperty("value") })
+    }
+
+    @Test
+    fun unreadableExistingGuardIsNeverReplaced() {
+        val file = folder.newFile("guard")
+        file.writeText("strikes=3\ndisabled=true\nbad=\\uXXXX\n")
+        val before = file.readBytes()
+        assertThrows(IllegalArgumentException::class.java) {
+            HostFiles.update(file) { fail("読み取りに失敗した状態で更新を実行しました") }
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            CrashGuard.beginAttempt(file, "rom", 8, 1)
+        }
+        assertArrayEquals(before, file.readBytes())
+        assertThrows(java.io.IOException::class.java) { HostFiles.read(folder.newFolder("directory")) }
+    }
+
+    @Test
+    fun unchangedDataKeepsOriginalBytesAndMissingFileStaysAbsent() {
+        val file = folder.root.resolve("guard")
+        assertTrue(HostFiles.update(file) { it.isEmpty() })
+        assertFalse(file.exists())
+        file.writeText("# original\nstrikes=2\n")
+        val before = file.readBytes()
+        assertEquals("2", HostFiles.update(file) { it.setProperty("strikes", "2") })
+        assertArrayEquals(before, file.readBytes())
+        assertFalse(CrashGuard.markHealthy(file, CrashGuard.State()))
+        assertArrayEquals(before, file.readBytes())
     }
 }

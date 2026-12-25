@@ -23,16 +23,15 @@
     public void onHotReloaded(io.github.libxposed.api.XposedModuleInterface$HotReloadedParam);
 }
 
-# Android Manifest 登録コンポーネント
--keep class net.ryuya_dev.arrowscapture.guard.GuardStatusProvider { *; }
--keep class io.github.libxposed.service.XposedProvider { *; }
-
 # libxposed service の Binder / AIDL / Parcelable 境界のみ保持
 -keep class io.github.libxposed.service.XposedServiceHelper {
     static void onBinderReceived(android.os.IBinder);
 }
--keep interface io.github.libxposed.service.I* { *; }
--keep class io.github.libxposed.service.I*$* { *; }
+-keep interface io.github.libxposed.service.IHotReloadCallback { *; }
+-keep interface io.github.libxposed.service.IXposedScopeCallback { *; }
+-keep interface io.github.libxposed.service.IXposedService { *; }
+-keep class io.github.libxposed.service.I*$Stub { *; }
+-keep class io.github.libxposed.service.I*$Stub$Proxy { *; }
 -keep class io.github.libxposed.service.* implements android.os.Parcelable {
     public static final ** CREATOR;
 }

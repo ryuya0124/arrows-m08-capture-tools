@@ -80,4 +80,21 @@ class AccessTest {
         clearAccessCaches()
         assertEquals(0, cachedFieldCount())
     }
+
+    private class Overloads {
+        private fun value() = 1
+        private fun value(flag: Boolean) = if (flag) 2 else 3
+        private fun value(number: Int) = number + 4
+    }
+
+    @Test
+    fun hotPathCachesAreSeparatedBySignature() {
+        val owner = Overloads()
+        repeat(10) {
+            assertEquals(1, owner.call("value"))
+            assertEquals(2, owner.call("value", true))
+            assertEquals(3, owner.call("value", false))
+            assertEquals(11, owner.call("value", 7))
+        }
+    }
 }

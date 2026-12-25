@@ -57,15 +57,29 @@ class TargetBridge(
 
     @Synchronized
     fun close() {
-        if (closed) return
+        if (closed && !registered && !worker.isAlive) return
         closed = true
         if (recording.targetBridge === this) recording.targetBridge = null
         try {
-            if (registered) runCatching { context.unregisterReceiver(this) }.onFailure(runtime::warn)
-        } finally {
+            if (registered) context.unregisterReceiver(this)
             registered = false
+        } finally {
             handler = null
-            runCatching { worker.quitSafely() }.onFailure(runtime::warn)
+            if (worker.isAlive) {
+                worker.quitSafely()
+                // 古い受信処理が残ったまま次の世代へ移らない。
+                if (Thread.currentThread() !== worker) {
+                    var interrupted = false
+                    while (worker.isAlive) {
+                        try {
+                            worker.join()
+                        } catch (_: InterruptedException) {
+                            interrupted = true
+                        }
+                    }
+                    if (interrupted) Thread.currentThread().interrupt()
+                }
+            }
         }
     }
 
@@ -104,24 +118,7 @@ class TargetBridge(
     /** 先行通知が間に合わない場合も同じ経路で解決する。キャッシュは現在のセッションに限る。 */
     private fun currentTarget(): AudioTarget? {
         val wm = recording.windowManager ?: return null
-        synchronized(wm.required("mGlobalLock")) {
-            val controller = wm.required("mContentRecordingController")
-            val session = controller.call("getContentRecordingSessionLocked")
-            return targets.current(session) { readTarget(controller, it) }
-        }
-    }
-
-    private fun readTarget(controller: Any, session: Any): AudioTarget? {
-        val content = session.call("getContentToRecord") as Int
-        if (content != 1 || session.call("isWaitingForConsent") != false) return null
-        val display = controller.call("getDisplayContent") ?: return null
-        val info = display.required("mDisplayInfo")
-        if (info.read("ownerPackageName") != Settings.SYSTEM_UI) return null
-        val id = RecordingId(session.call("getVirtualDisplayId") as Int, session.call("getTaskId") as Int)
-        if (display.call("getDisplayId") != id.display) return null
-        val uid = session.call("getTargetUid") as Int
-        if (uid < 0) return null
-        return AudioTarget(id, content, info.required("ownerUid") as Int, uid)
+        return recording.audioAccess?.current(wm, targets)
     }
 
     companion object {
@@ -159,5 +156,56 @@ class TargetBridge(
             val options = BroadcastOptions.makeBasic().setShareIdentityEnabled(true)
             context.sendBroadcast(intent, PERMISSION, options.toBundle())
         }
+    }
+}
+
+/** 録画開始前に端末ごとのセッションと仮想ディスプレイの取得経路を確定する。 */
+internal class RecordingControllerAccess(manager: Class<*>) {
+    private val controller = requireNotNull(manager.fieldOrNull("mContentRecordingController"))
+    private val sessionGetter = controller.type.methodOrNull("getContentRecordingSessionLocked")
+    private val sessionField = controller.type.fieldOrNull("mSession")
+        ?: controller.type.fieldOrNull("mContentRecordingSession")
+    private val displayGetter = controller.type.methodOrNull("getDisplayContent")
+    private val displayField = controller.type.fieldOrNull("mDisplayContent")
+    private val root = manager.fieldOrNull("mRoot")
+    private val displayById = root?.type?.methodOrNull("getDisplayContent", Integer.TYPE)
+
+    init {
+        requireNotNull(manager.fieldOrNull("mGlobalLock"))
+        val session = requireNotNull(sessionGetter?.returnType ?: sessionField?.type)
+        for (name in listOf("getContentToRecord", "getVirtualDisplayId", "getTaskId", "getTargetUid")) {
+            require(session.methodOrNull(name)?.returnType == Integer.TYPE) { "録画対象の取得に未対応です: $name" }
+        }
+        require(session.methodOrNull("isWaitingForConsent")?.returnType == java.lang.Boolean.TYPE)
+        val display = requireNotNull(displayGetter?.returnType ?: displayField?.type ?: displayById?.returnType)
+        require(display.methodOrNull("getDisplayId")?.returnType == Integer.TYPE)
+        val info = requireNotNull(display.fieldOrNull("mDisplayInfo")).type
+        require(info.fieldOrNull("ownerPackageName")?.type == String::class.java)
+        require(info.fieldOrNull("ownerUid")?.type == Integer.TYPE)
+    }
+
+    fun current(manager: Any, cache: AudioTargetCache): AudioTarget? {
+        synchronized(manager.required("mGlobalLock")) {
+            val owner = controller.get(manager) ?: return null
+            val session = if (sessionGetter != null) sessionGetter.invoke(owner) else sessionField?.get(owner)
+            return cache.current(session) { readTarget(manager, owner, it) }
+        }
+    }
+
+    private fun readTarget(manager: Any, owner: Any, session: Any): AudioTarget? {
+        val content = session.call("getContentToRecord") as Int
+        if (content != 1 || session.call("isWaitingForConsent") != false) return null
+        val id = RecordingId(session.call("getVirtualDisplayId") as Int, session.call("getTaskId") as Int)
+        val display = when {
+            displayGetter != null -> displayGetter.invoke(owner)
+            displayField != null -> displayField.get(owner)
+            else -> displayById?.invoke(root?.get(manager), id.display)
+        } ?: return null
+        if (display.call("getDisplayId") != id.display) return null
+        val info = display.required("mDisplayInfo")
+        if (info.read("ownerPackageName") != Settings.SYSTEM_UI) return null
+        val uid = session.call("getTargetUid") as Int
+        if (uid < 0) return null
+        return AudioTarget(id, content, info.required("ownerUid") as Int, uid)
     }
 }

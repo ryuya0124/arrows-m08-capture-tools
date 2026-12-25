@@ -22,7 +22,7 @@ In the stock app recording dialog, select internal audio or microphone plus inte
 2. Enable arrows Capture Tools for the system framework (`system`) and `com.android.systemui`. Reboot after first activation.
 3. Open the app and tap **Refresh status**. Check both host PIDs and their crash protection status. The expected result for system_server is **Reflection**. Once SystemUI finishes initializing, start the stock recorder from Quick Settings.
 
-Stop recording and close the recording dialog before upgrading. Use the same script for updates. Automatic reload is disabled. **Refresh status** only runs diagnostics. Use **Check and reload pending updates** to retry pending processes.
+Stop recording and close the recording dialog before upgrading. Use the same script for updates. Automatic reload is disabled. **Refresh status** only runs diagnostics. Use **Check and reload pending or failed processes** to apply updates or retry initialization.
 
 **If Vector dex2oat is contaminated, do not update APKs, compile, or reload. Fully reboot the device.** A soft restart or crash protection reset cannot clear contamination. Installation always requires a successful check. If the app lacks root access for a direct FD check, manual reload and crash protection reset remain available on a normal boot with no recorded contamination. After a soft restart, both actions require a successful check. Other installation methods bypass this check.
 
@@ -46,7 +46,7 @@ The module adapts rotation correction, window locking, and playback selection fr
 
 ## Build
 
-Use JDK 21, Android SDK Platform 37, Android SDK Build Tools, and the included Gradle 9.6 wrapper. Set `ANDROID_HOME` to your SDK directory.
+Use JDK 21, Android SDK Platform 37.2, Android SDK Build Tools, and the included Gradle 9.9.4 wrapper. Set `ANDROID_HOME` to your SDK directory.
 
 ```sh
 ./gradlew testReleaseUnitTest assembleDebug assembleRelease

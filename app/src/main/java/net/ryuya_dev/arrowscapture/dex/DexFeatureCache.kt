@@ -34,7 +34,7 @@ class DexFeatureCache(
 
     fun read(system: Boolean) = runCatching { results.read(system) }.getOrNull()
 
-    fun rejectBindings() {
+    private fun rejectBindings() {
         runCatching { results.reject() }
             .onFailure { Log.w(Settings.LOG_TAG, "解析失敗を保存できませんでした", it) }
     }
@@ -60,10 +60,12 @@ class DexFeatureCache(
             rejectBindings()
             return emptyMap()
         }
-        runCatching { results.save(result) }
-            .onFailure { Log.w(Settings.LOG_TAG, "解析結果を保存できませんでした", it) }
         return result
     }
+
+    internal fun <T> installCandidate(
+        bindings: Map<String, String>, cached: Boolean, installAndActivate: () -> T,
+    ): T = results.installCandidate(bindings, cached, installAndActivate)
 
     private fun ensureNativeLoaded() {
         if (nativeLoaded) return
@@ -109,7 +111,20 @@ internal class FeatureResults(
         }
     }
 
-    fun save(bindings: Map<String, String>) {
+    /** 登録と有効化の両方が完了した記述子だけで失敗履歴を消す。 */
+    fun <T> installCandidate(
+        bindings: Map<String, String>, cached: Boolean, installAndActivate: () -> T,
+    ): T {
+        if (bindings.isEmpty()) return installAndActivate()
+        val installed = runCatching(installAndActivate)
+        runCatching {
+            if (installed.isFailure) reject()
+            else if (!cached) save(bindings)
+        }.onFailure { Log.w(Settings.LOG_TAG, "登録結果を保存できませんでした", it) }
+        return installed.getOrThrow()
+    }
+
+    private fun save(bindings: Map<String, String>) {
         HostFiles.update(file) {
             it.clear()
             it["signature"] = key

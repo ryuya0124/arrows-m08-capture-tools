@@ -185,7 +185,7 @@ internal class VectorSafetyGate {
         server: ServerGeneration?, health: RuntimeHealthGuard, now: Long, encoded: String?,
     ): Boolean {
         observe(server)
-        if (health.tripped || health.pressure || result.state == VectorSafetyState.CONTAMINATED)
+        if (health.paused || result.state == VectorSafetyState.CONTAMINATED)
             return false
         if (encoded != null) {
             val proof = VectorInspection.decode(encoded)
@@ -201,7 +201,7 @@ internal class VectorSafetyGate {
 
     @Synchronized
     fun permitsHostWork(health: RuntimeHealthGuard, now: Long): Boolean {
-        if (health.tripped || health.pressure || !serverAvailable) return false
+        if (health.paused || !serverAvailable) return false
         return when (result.state) {
             VectorSafetyState.HEALTHY -> result.isFresh(now)
             VectorSafetyState.NO_ROOT -> result.allowsActions
@@ -209,6 +209,11 @@ internal class VectorSafetyGate {
             else -> false
         }
     }
+
+    /** 負荷で保留したリセットに限り、受理時の検査と同一の世代であることを再確認する。 */
+    @Synchronized
+    fun acceptsDeferredReset(proof: VectorInspection?, health: RuntimeHealthGuard): Boolean =
+        !health.paused && serverAvailable && proof != null && proof == result && result.allowsActions
 
     companion object {
         const val KEY = "vector_fd_inspection"

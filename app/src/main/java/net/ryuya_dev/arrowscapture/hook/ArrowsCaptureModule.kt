@@ -65,11 +65,16 @@ class ArrowsCaptureModule internal constructor(
     @Volatile private var runtime: HostRuntime? = null
     @Volatile private var hooks: HostHooks? = null
     private var bridge: TargetBridge? = null
-    private var blocked = false
+    private var bridgeFailed = false
+    @Volatile private var phase = HostPhase.CONNECTING
+    private val blocked get() = phase == HostPhase.BLOCKED
+    private val resets = ResetEpochs()
+    private var settingsRequest: SettingsRequest? = null
     private var healthy = false
-    private var busy = false
+    private val busy get() = phase == HostPhase.CONNECTING || phase == HostPhase.INSTALLING
     @Volatile private var retired = false
-    private var reportGeneration = 0L
+    private var cleanupFailed = false
+    private val generations = ReportGenerations()
     private val worker = executor("ArrowsCapture-Init")
     // 報告先の応答が遅れてもブリッジの登録と正常稼働の判定を進める。
     private val reports = executor("ArrowsCapture-Report")
@@ -80,6 +85,7 @@ class ArrowsCaptureModule internal constructor(
             }
             .apply {
                 setExecuteExistingDelayedTasksAfterShutdownPolicy(false)
+                removeOnCancelPolicy = true
                 setKeepAliveTime(30, TimeUnit.SECONDS)
                 allowCoreThreadTimeOut(true)
             }
@@ -98,7 +104,11 @@ class ArrowsCaptureModule internal constructor(
         // 接続を断念して初期化に進めないときも、旧フックを残さず再読込を可能にする。
         fun connectionFailed() {
             pendingOldHooks.unhookAll()
-            synchronized(this) { if (settings == null) busy = false }
+            synchronized(this) {
+                if (settings != null || retired) return
+                phase = HostPhase.FAILED
+                if (!target.system || channel != null) reportLater(target, lastState, "failed")
+            }
         }
 
         retry(worker, 0, { channel == null }, onExhausted = ::connectionFailed) {
@@ -118,13 +128,19 @@ class ArrowsCaptureModule internal constructor(
             val link = HostChannel(context, target.system) { data ->
                 enqueue {
                     if (target.system) {
-                        applySettings(target, checkNotNull(data), settings != null)
+                        if (data == null || !data.containsKey(Option.ENABLED.key)) return@enqueue
+                        settingsRequest?.finish()
+                        settingsRequest = null
+                        applySettings(target, data, settings != null)
                     } else if (data == null) {
                         channel?.update(checkNotNull(prefs).snapshot())
                     } else {
                         val report = GuardReport.fromBundle(data) ?: return@enqueue
                         if (report.host != Settings.SYSTEM) return@enqueue
-                        retry(reports, 0, { !health.tripped && !health.pressure }) { publish(report) }
+                        val generation = generations.next(report.host)
+                        retry(reports, 0, {
+                            generations.current(report.host, generation) && !health.paused
+                        }) { publish(report) }
                     }
                 }
             }
@@ -137,15 +153,13 @@ class ArrowsCaptureModule internal constructor(
                 link.close()
                 return@retry
             }
-            retry(worker, 0, { settings == null }, onExhausted = ::connectionFailed) {
-                if (target.system) {
-                    // 起動順序が逆でも、どちらかの登録時に必ず最新設定を要求する。
-                    link.request()
-                } else {
-                    val data = checkNotNull(prefs).snapshot()
-                    runCatching { link.update(data) }.onFailure(::warn)
-                    applySettings(target, data, false)
-                }
+            if (target.system) {
+                settingsRequest = SettingsRequest(worker, link::request, ::connectionFailed, ::warn)
+                settingsRequest?.start()
+            } else retry(worker, 0, { settings == null }, onExhausted = ::connectionFailed) {
+                val data = checkNotNull(prefs).snapshot()
+                runCatching { link.update(data) }.onFailure(::warn)
+                applySettings(target, data, false)
             }
         }
     }
@@ -164,24 +178,39 @@ class ArrowsCaptureModule internal constructor(
                 safety.observe(server)
             }
         }
+        if (previous == null) phase = HostPhase.WAITING
         if (safety.result.state == VectorSafetyState.CONTAMINATED) {
             pendingOldHooks.unhookAll()
             return
         }
-        val reset = previous?.getLong(Settings.RESET) != data.getLong(Settings.RESET)
-        if (previous == null || (busy && runtime == null && permitsWork()) ||
-            (reset && blocked && permitsWork())) {
-            if (!health.tripped) initialize(target)
-        } else if (Option.entries.any {
-                previous.getBoolean(it.key) != data.getBoolean(it.key)
-            }) {
+        resets.receive(data.getLong(Settings.RESET), safety, health, SystemClock.elapsedRealtime())
+        if (runtime == null) {
+            resumeInitialization(target)
+        } else {
             runtime?.runIfCurrent(cleanup = true) {
-                runtime?.updateOptions(data)
-                if (!health.tripped) hooks?.settingsChanged()
+                val changed = runtime?.updateOptions(data) ?: 0
+                if (!health.tripped && changed != 0) hooks?.settingsChanged(changed)
+                applyActiveReset(target)
             }
         }
         if (target.system && previous != null && lastSource.isNotEmpty())
             reportLater(target, lastState, lastSource)
+    }
+
+    private fun applyActiveReset(target: Host) {
+        if (!resets.canApply(safety, health, SystemClock.elapsedRealtime())) return
+        val state = CrashGuard.resetActive(
+            HostFiles(target.id, target.data).guard, lastState, resets.received,
+        ) ?: return
+        resets.markApplied(state.resetEpoch)
+        reportLater(target, state, lastSource)
+    }
+
+    private fun resumeInitialization(target: Host) {
+        if (health.paused || settings == null || runtime != null || retired) return
+        safety.observe(ServerGeneration.current())
+        if (phase == HostPhase.WAITING || phase.canRetry(resets, safety, health, SystemClock.elapsedRealtime()))
+            initialize(target)
     }
 
     private fun permitsWork(): Boolean {
@@ -237,12 +266,12 @@ class ArrowsCaptureModule internal constructor(
     private fun start(target: Host): Boolean {
         if (retired || host != null) return false
         host = target
-        busy = true
+        phase = HostPhase.CONNECTING
         try {
             monitor.execute { observe(target, first = true) }
         } catch (error: Throwable) {
             host = null
-            busy = false
+            phase = HostPhase.FAILED
             pendingOldHooks.unhookAll()
             throw error
         }
@@ -253,7 +282,7 @@ class ArrowsCaptureModule internal constructor(
         if (retired) return
         safety.observe(ServerGeneration.current())
         val stopped = health.tripped
-        val paused = stopped || health.pressure
+        val paused = health.paused
         runCatching {
             health.observe(RuntimeHealthGuard.sample(), SystemClock.elapsedRealtime())
         }.onFailure {
@@ -262,11 +291,11 @@ class ArrowsCaptureModule internal constructor(
         }
         val justStopped = !stopped && health.tripped
         val recovered = stopped && !health.tripped
-        val pause = health.tripped || health.pressure
+        val pause = health.paused
         synchronized(this) {
             if (retired) return
             if (pause && !paused) {
-                reportGeneration++
+                generations.invalidateAll()
                 reports.queue.clear()
             }
             monitor.schedule({ observe(target) }, health.intervalSeconds, TimeUnit.SECONDS)
@@ -280,15 +309,15 @@ class ArrowsCaptureModule internal constructor(
         if (!first && !justStopped && !recovered && !(paused && !pause)) return
         enqueue {
             if (justStopped) {
-                bridge?.close()
+                runCatching { bridge?.close() }.onFailure(::warn)
                 bridge = null
             }
             if (first) startChannel(target)
+            if (paused && !pause) {
+                if (runtime == null) resumeInitialization(target)
+                else runtime?.runIfCurrent { applyActiveReset(target) }
+            }
             if (recovered && settings != null) {
-                if (busy || blocked) {
-                    if (!health.tripped) initialize(target)
-                    return@enqueue
-                }
                 runtime?.runIfCurrent {
                     runtime?.updateOptions(checkNotNull(settings))
                     hooks?.settingsChanged()
@@ -313,16 +342,17 @@ class ArrowsCaptureModule internal constructor(
                 pendingOldHooks.unhookAll()
                 return
             }
-            if (runtime != null) return
-            busy = true
-            blocked = false
+            if (runtime != null || health.paused) return
+            phase = HostPhase.INSTALLING
             healthy = false
-            reportGeneration++
+            generations.next(target.id)
         }
         try {
             pendingOldHooks.unhookAfter { installHooks(target) }
         } finally {
-            synchronized(this) { busy = false }
+            synchronized(this) {
+                if (phase == HostPhase.INSTALLING) phase = HostPhase.FAILED
+            }
         }
     }
 
@@ -337,13 +367,14 @@ class ArrowsCaptureModule internal constructor(
             val cache = DexFeatureCache(moduleApplicationInfo, files.cache, target.apk, target.splits)
             val attempt = CrashGuard.beginAttempt(
                 files.guard, cache.signature, BuildConfig.VERSION_CODE,
-                preferences.getLong(Settings.RESET, 0), previousAttempt,
+                resets.received, previousAttempt,
                 if (target.system) null else lastLowMemoryExit(), Process.myPid(),
             )
             currentAttempt = attempt
             previousAttempt = attempt.state.attemptId
-            blocked = !attempt.allowed
-            if (blocked) {
+            resets.markApplied(attempt.state.resetEpoch)
+            if (!attempt.allowed) {
+                phase = HostPhase.BLOCKED
                 reportLater(target, attempt.state, "blocked")
                 return
             }
@@ -369,16 +400,17 @@ class ArrowsCaptureModule internal constructor(
                 )
                 val rt = HostRuntime(this, health, ::permitsWork, deoptSession)
                 val feature = runCatching {
-                    rt.updateOptions(preferences)
-                    val instance = if (target.system) RecordingHooks(rt) else AudioHooks(rt)
-                    rt.addCleanup { instance.dispose() }
-                    instance.install(Access(target.loader, candidate))
-                    rt.activate()
-                    activated = true
-                    instance
+                    cache.installCandidate(candidate, cached = hit != null) {
+                        rt.updateOptions(preferences)
+                        val instance = if (target.system) RecordingHooks(rt) else AudioHooks(rt)
+                        rt.addCleanup { instance.dispose() }
+                        instance.install(Access(target.loader, candidate))
+                        rt.activate()
+                        activated = true
+                        instance
+                    }
                 }.onFailure {
                     rt.rollback()
-                    if (candidate.isNotEmpty()) cache.rejectBindings()
                     warn(it)
                 }.getOrNull() ?: continue
                 hooks = feature
@@ -398,16 +430,21 @@ class ArrowsCaptureModule internal constructor(
                 if (target.system) ensureBridgeRegistered(rt)
                 retry(worker, 15, { runtime === rt && rt.ready && !healthy }) {
                     rt.runIfCurrent(cleanup = true) {
-                        if (CrashGuard.markHealthy(files.guard, attempt.state)) {
+                        if (CrashGuard.markHealthy(files.guard, lastState)) {
                             healthy = true
-                            reportLater(target, attempt.state, source)
+                            reportLater(target, lastState, source)
                         }
                     }
                 }
+                phase = HostPhase.ACTIVE
                 return
             }
         } catch (error: Throwable) {
             warn(error)
+            if (activated) {
+                phase = HostPhase.ACTIVE
+                return
+            }
         }
 
         // 全候補の失敗と初期化中の例外で、今回の仮加算だけを同じ手順で戻す。
@@ -422,6 +459,7 @@ class ArrowsCaptureModule internal constructor(
                 )
             }
         }
+        phase = HostPhase.FAILED
         reportLater(target, state, "failed")
     }
 
@@ -444,13 +482,7 @@ class ArrowsCaptureModule internal constructor(
                             onExhausted()
                             warn(error)
                         } else {
-                            val next = when (attempt) {
-                                1 -> 2L
-                                2 -> 5L
-                                3 -> 10L
-                                4 -> 15L
-                                else -> 30L
-                            }
+                            val next = retrySeconds(attempt)
                             retry(executor, next, current, attempt + 1, onExhausted, action)
                         }
                     }
@@ -463,7 +495,10 @@ class ArrowsCaptureModule internal constructor(
 
     private fun ensureBridgeRegistered(rt: HostRuntime) {
         fun needed() = bridge == null && runtime === rt && rt.available()
-        retry(worker, 0, ::needed) {
+        retry(worker, 0, ::needed, onExhausted = {
+            bridgeFailed = true
+            reportLater(checkNotNull(host), lastState, lastSource)
+        }) {
             val registered = TargetBridge(checkNotNull(currentContext()), rt, hooks as RecordingHooks)
             registered.register()
             val keep = synchronized(this) {
@@ -474,6 +509,10 @@ class ArrowsCaptureModule internal constructor(
                 }
             }
             if (!keep) registered.close()
+            else if (bridgeFailed) {
+                bridgeFailed = false
+                reportLater(checkNotNull(host), lastState, lastSource)
+            }
         }
     }
 
@@ -481,12 +520,14 @@ class ArrowsCaptureModule internal constructor(
     private fun reportLater(target: Host, state: CrashGuard.State, source: String) {
         lastState = state
         lastSource = source
-        val generation = ++reportGeneration
-        fun current() = generation == reportGeneration && !health.tripped && !health.pressure
+        val generation = generations.next(target.id)
+        fun current() = generations.current(target.id, generation) && !health.paused
         if (retired || !current()) return
         val data = GuardReport(
             target.id, Process.myPid(), BuildConfig.VERSION_CODE, blocked,
             if (healthy) 0 else state.strikes, source, state.resetEpoch,
+            target.system && hooks is RecordingHooks &&
+                (bridgeFailed || (hooks as? RecordingHooks)?.audioAccess == null),
         )
         retry(reports, 0, ::current) {
             if (target.system) checkNotNull(channel).report(data) else publish(data)
@@ -494,7 +535,7 @@ class ArrowsCaptureModule internal constructor(
     }
 
     private fun publish(data: GuardReport) {
-        if (host?.system != false || retired || health.tripped || health.pressure) return
+        if (host?.system != false || retired || health.paused) return
         val context = checkNotNull(currentContext())
         checkNotNull(context.contentResolver.acquireUnstableContentProviderClient(
             GuardStatusProvider.uri()
@@ -505,14 +546,12 @@ class ArrowsCaptureModule internal constructor(
 
     override fun onHotReloading(param: HotReloadingParam): Boolean {
         // 停止中は要求の付加情報にも触れず、既存のフックをそのまま残す。
-        if (health.tripped || health.pressure ||
-            safety.result.state == VectorSafetyState.CONTAMINATED) return false
+        if (health.paused || safety.result.state == VectorSafetyState.CONTAMINATED) return false
         if (!safety.onHotReloading(ServerGeneration.current(), health, SystemClock.elapsedRealtime(),
                 param.extras?.getString(VectorSafetyGate.KEY))) return false
-        val oldBridge: TargetBridge?
         synchronized(this) {
             val current = host ?: return false
-            if (retired || busy || !permitsWork()) return false
+            if ((retired && !cleanupFailed) || busy || !permitsWork()) return false
             val savedState = arrayListOf(
                 current.system,
                 current.loader,
@@ -522,7 +561,7 @@ class ArrowsCaptureModule internal constructor(
                 previousAttempt.orEmpty(),
             )
             val rt = runtime
-            if (rt != null) {
+            if (!retired && rt != null) {
                 val saved = rt.retireIfIdle({ hooks?.idleForHotReload() != false }) {
                     param.setSavedInstanceState(savedState)
                 }
@@ -531,25 +570,29 @@ class ArrowsCaptureModule internal constructor(
                 param.setSavedInstanceState(savedState)
             }
             retired = true
+            cleanupFailed = false
             monitor.shutdown()
-            oldBridge = bridge
-            bridge = null
             pendingOldHooks.unhookAll()
         }
-        val closeResources: () -> Unit = {
-            runCatching { channel?.close() }.onFailure(::warn)
-            runCatching { prefs?.unregisterOnSharedPreferenceChangeListener(listener) }.onFailure(::warn)
-            runCatching { oldBridge?.close() }.onFailure(::warn)
-        }
-        runCatching { worker.execute(closeResources) }.onFailure {
-            warn(it)
-            closeResources()
-        }
-        worker.shutdown()
         reports.shutdownNow()
+        // 解除に失敗した場合は承認せず、次の要求で未解除の資源だけを再試行する。
+        val closed = runCatching { closeAndShutdown(worker, ::closeResources) }
+            .onFailure(::warn).isSuccess
         runCatching { hooks?.dispose() }.onFailure(::warn)
+        hooks = null
         clearAccessCaches()
-        return true
+        synchronized(this) { cleanupFailed = !closed }
+        return closed
+    }
+
+    private fun closeResources() {
+        settingsRequest?.finish()
+        settingsRequest = null
+        runCatching { channel?.close() }.onSuccess { channel = null }.onFailure(::warn)
+        runCatching { prefs?.unregisterOnSharedPreferenceChangeListener(listener) }
+            .onSuccess { prefs = null }.onFailure(::warn)
+        runCatching { bridge?.close() }.onSuccess { bridge = null }.onFailure(::warn)
+        check(channel == null && prefs == null && bridge == null) { "ホストの解除が完了していません" }
     }
 
     override fun onHotReloaded(param: HotReloadedParam) {

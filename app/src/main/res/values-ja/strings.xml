@@ -1,9 +1,6 @@
 <resources>
     <string name="app_name">arrows Capture Tools</string>
     <string name="module_description">arrows Alpha の標準画面録画をカスタマイズします。</string>
-    <string name="audio_scope">内部音声の範囲</string>
-    <string name="audio_target">対象アプリのみ</string>
-    <string name="audio_device">端末全体</string>
     <string name="connected">Vector に接続済み</string>
     <string name="disconnected">Vector に未接続</string>
     <string name="no_settings">Vector の設定を読み込めません</string>
@@ -32,6 +29,7 @@
     <string name="reloading">更新中</string>
     <string name="stale">更新待ち</string>
     <string name="failed">初期化失敗</string>
+    <string name="audio_unavailable">このシステムでは対象アプリの音声に限定できません。</string>
     <string name="blocked">保護のため停止</string>
     <string name="checking">起動確認中</string>
     <string name="healthy">正常</string>
@@ -41,7 +39,7 @@
     <string name="unavailable">未解決</string>
     <string name="diagnostic">%1$s　%2$s（起動カウント %3$d）・ %4$s</string>
     <string name="reset_sent">リセットを要求しました。</string>
-    <string name="reload">検査して更新待ちのプロセスを再読込</string>
+    <string name="reload">検査して更新待ち・初期化失敗のプロセスを再読込</string>
     <string name="vector_checking">Vector dex2oat を検査中…</string>
     <string name="vector_healthy">Vector dex2oat は正常です（HEALTHY）</string>
     <string name="vector_contaminated">Vector dex2oat が汚染状態です。APK更新・コンパイル・再読込を行わず、端末を完全再起動してください</string>

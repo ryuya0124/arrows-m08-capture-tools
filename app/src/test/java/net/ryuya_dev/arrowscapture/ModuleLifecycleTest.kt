@@ -1,5 +1,6 @@
 package net.ryuya_dev.arrowscapture
 
+import net.ryuya_dev.arrowscapture.ui.ConfirmedSettings
 import android.content.SharedPreferences
 import dev.ryuya.xposedkit.CancelHandle
 import dev.ryuya.xposedkit.UnlockGate
@@ -111,14 +112,9 @@ class ModuleLifecycleTest {
             Settings.RESET to "invalid", VectorSafetyGate.KEY to 42,
             Option.ENABLED.key to "invalid", Option.ROTATION.key to false,
         )
-        val prefs = testProxy<SharedPreferences> { method, args ->
-            val key = args[0] as String
-            when (method) {
-                "getLong" -> values[key] as Long
-                "getString" -> values[key] as String?
-                "getBoolean" -> (values[key] ?: args[1]) as Boolean
-                else -> error("想定外の設定読み取りです: $method")
-            }
+        val prefs = testProxy<SharedPreferences> { method, _ ->
+            check(method == "getAll")
+            values
         }
         // 実機での Bundle への書き込みをマップで受け、キーと値の両方を検証する。
         fun read() = mutableMapOf<String, Any?>().also { result ->
@@ -186,5 +182,20 @@ class ModuleLifecycleTest {
         assertEquals(1, wait.cancellations)
         assertTrue(wait.runtime.retireIfIdle { true })
         assertEquals(1, wait.cancellations)
+    }
+
+    @Test
+    fun malformedRemoteAndUiSettingsUseTheSameParser() {
+        val values = Option.entries.associate { it.key to "不正" }
+        val preferences = testProxy<SharedPreferences> { method, _ ->
+            check(method == "getAll")
+            values
+        }
+        val host = mutableMapOf<String, Boolean>()
+        preferences.snapshot(host::set, { _, _ -> }, { _, _ -> })
+        val ui = ConfirmedSettings().read(Any()) { values }
+        for (option in Option.entries) assertEquals(ui[option], host[option.key])
+        assertFalse(ui.getValue(Option.ENABLED))
+        assertTrue(ui.getValue(Option.APP_AUDIO_ONLY))
     }
 }

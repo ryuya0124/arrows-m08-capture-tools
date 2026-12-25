@@ -3,10 +3,12 @@ package net.ryuya_dev.arrowscapture.hook
 import android.content.Context
 import android.hardware.display.VirtualDisplay
 import android.media.AudioPlaybackCaptureConfiguration.Builder
+import android.media.projection.MediaProjection
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
+import android.view.Surface
 import android.view.View
 import android.view.ViewGroup
 import android.widget.AdapterView
@@ -52,14 +54,15 @@ class AudioHooks(private val runtime: HostRuntime) : HostHooks {
     }
 
     private val restrictedStarts = AtomicInteger()
-    private class RestrictedStart(val recorder: Any, val task: Int)
+    private inner class RestrictedStart(val recorder: Any, val task: Int) {
+        val targets = AudioTargetRequest(sender)
+    }
     private val restricted = ThreadLocal<RestrictedStart?>()
     private val sender = ThreadPoolExecutor(
         1, 1, 10, TimeUnit.SECONDS, LinkedBlockingQueue(8),
     ) { task ->
         Thread(task, "ArrowsCapture-AudioTarget").apply { isDaemon = true }
     }.apply { allowCoreThreadTimeOut(true) }
-    private val targets = AudioTargetRequest(sender)
     private class AudioFilter(val uid: Int) {
         var applied = false
     }
@@ -88,7 +91,7 @@ class AudioHooks(private val runtime: HostRuntime) : HostHooks {
         if (Looper.myLooper() == main.looper) restore() else main.post { restore() }
     }
 
-    override fun settingsChanged() {
+    override fun settingsChanged(changed: Int) {
         if (!runtime.active()) choices.clear()
         main.post {
             runtime.runIfCurrent {
@@ -164,9 +167,33 @@ class AudioHooks(private val runtime: HostRuntime) : HostHooks {
             try {
                 restricted.withValue(request) { chain.proceed() }
             } finally {
-                if (request != null) restrictedStarts.decrementAndGet()
+                if (request != null) {
+                    request.targets.cancel()
+                    restrictedStarts.decrementAndGet()
+                }
             }
         }
+        // 録画開始の同じスレッドで仮想ディスプレイが確定した時点から問い合わせる。
+        // 先行取得に未対応の端末では、録音設定の構築時に改めて要求する。
+        runCatching {
+            val create = MediaProjection::class.java.getDeclaredMethod(
+                "createVirtualDisplay", String::class.java, Integer.TYPE, Integer.TYPE,
+                Integer.TYPE, Integer.TYPE, Surface::class.java, VirtualDisplay.Callback::class.java,
+                Handler::class.java,
+            )
+            runtime.hook(create) { chain ->
+                val display = chain.proceed()
+                val request = restricted.get()
+                if (display is VirtualDisplay && request != null) runCatching {
+                    val id = RecordingId(display.display.displayId, request.task)
+                    request.targets.prefetch(id) { reply ->
+                        TargetBridge.request(checkNotNull(currentContext()), id, reply)
+                    }
+                }.onFailure(runtime::warn)
+                display
+            }
+        }.onFailure(runtime::warn)
+
         // 録音設定の構築中に停止しても、選択済みのアプリ限定を解除しない。
         val abortRestricted = XposedInterface.Hooker { chain ->
             if (restrictedStarts.get() != 0 && restricted.get() != null)
@@ -177,13 +204,12 @@ class AudioHooks(private val runtime: HostRuntime) : HostHooks {
             val startRequest = restricted.get() ?: return@hook chain.proceed()
             val uid =
                 try {
-                    val context =
-                        chain.args.filterIsInstance<Context>().firstOrNull()
-                            ?: currentContext()
-                            ?: throw IOException("録音用のコンテキストを取得できませんでした")
+                    val context = chain.args.firstOrNull { it is Context } as? Context
                     val display = startRequest.recorder.required("mVirtualDisplay") as VirtualDisplay
                     val id = RecordingId(display.display.displayId, startRequest.task)
-                    targets.request { reply -> TargetBridge.request(context, id, reply) }
+                    startRequest.targets.request(id) { reply ->
+                        TargetBridge.request(context ?: checkNotNull(currentContext()), id, reply)
+                    }
                 } catch (error: IOException) {
                     throw error
                 } catch (error: Throwable) {

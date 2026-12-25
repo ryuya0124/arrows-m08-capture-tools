@@ -92,4 +92,18 @@ class CrashGuardTest {
         assertEquals("1", props["strikes"])
         assertEquals(2, CrashGuard.beginAttempt(file, "rom", 1, 0).state.strikes)
     }
+
+    @Test
+    fun resettingAnActiveAttemptKeepsItsHealthCheckAndRejectsAnOldAttempt() {
+        val file = folder.root.resolve("guard")
+        val old = CrashGuard.beginAttempt(file, "rom", 8, 0).state
+        val current = CrashGuard.beginAttempt(file, "rom", 8, 0).state
+        assertNull(CrashGuard.resetActive(file, old, 1))
+        val reset = checkNotNull(CrashGuard.resetActive(file, current, 2))
+        assertEquals(1, reset.strikes)
+        assertEquals(2L, reset.resetEpoch)
+        assertTrue(CrashGuard.markHealthy(file, reset))
+        assertEquals(0, CrashGuard.resetActive(file, reset, 3)?.strikes)
+        assertNull(CrashGuard.resetActive(file, reset, 2))
+    }
 }

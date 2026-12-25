@@ -2,6 +2,8 @@ package net.ryuya_dev.arrowscapture.hook
 
 import android.app.Application
 import android.content.Context
+import java.lang.invoke.MethodHandle
+import java.lang.invoke.MethodHandles
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
@@ -34,42 +36,60 @@ class Access(val loader: ClassLoader, private val bindings: Map<String, String>)
 
 private const val CACHE_LIMIT = 256
 private object MissingField
-private val fields = ConcurrentHashMap<Pair<Class<*>, String>, Any>()
-private val methods = ConcurrentHashMap<Pair<Class<*>, String>, Method>()
+private class Members {
+    val fields = ConcurrentHashMap<String, Any>()
+    val noArgs = ConcurrentHashMap<String, MethodHandle>()
+    val booleans = ConcurrentHashMap<String, MethodHandle>()
+    val integers = ConcurrentHashMap<String, MethodHandle>()
+}
 
-private fun Class<*>.findMethod(name: String, vararg types: Class<*>): Method {
-    for (owner in generateSequence<Class<*>>(this) { it.superclass }) {
+private val members = ConcurrentHashMap<Class<*>, Members>()
+
+private fun Class<*>.members(): Members {
+    members[this]?.let { return it }
+    if (members.size >= CACHE_LIMIT) members.clear()
+    val created = Members()
+    return members.putIfAbsent(this, created) ?: created
+}
+
+internal fun Class<*>.methodOrNull(name: String, vararg types: Class<*>): Method? {
+    var owner: Class<*>? = this
+    while (owner != null) {
         try {
-            return owner.getDeclaredMethod(name, *types)
+            return owner.getDeclaredMethod(name, *types).apply { isAccessible = true }
         } catch (_: NoSuchMethodException) {
-            // 親クラスの宣言も調べる。
+            owner = owner.superclass
         }
     }
-    throw NoSuchMethodException("${this.name}.$name${types.contentToString()}")
+    return null
 }
 
-internal fun clearAccessCaches() {
-    fields.clear()
-    methods.clear()
-}
+private fun Class<*>.findMethod(name: String, vararg types: Class<*>): Method =
+    methodOrNull(name, *types) ?: throw NoSuchMethodException("${this.name}.$name")
 
-internal fun cachedFieldCount() = fields.size
+internal fun clearAccessCaches() = members.clear()
 
-private fun Any.memberOrNull(name: String): Field? {
-    val key = javaClass to name
-    fields[key]?.let { return it as? Field }
+internal fun cachedFieldCount() = members.values.sumOf { it.fields.size }
+
+internal fun Class<*>.fieldOrNull(name: String): Field? {
+    val fields = members().fields
+    fields[name]?.let { return it as? Field }
     if (fields.size >= CACHE_LIMIT) fields.clear()
-    return fields.computeIfAbsent(key) {
-        for (owner in generateSequence<Class<*>>(javaClass) { it.superclass }) {
-            try {
-                return@computeIfAbsent owner.getDeclaredField(name).apply { isAccessible = true }
-            } catch (_: NoSuchFieldException) {
-                // 親クラスの宣言も調べる。
-            }
+    var owner: Class<*>? = this
+    while (owner != null) {
+        try {
+            val field = owner.getDeclaredField(name).apply { isAccessible = true }
+            fields[name] = field
+            return field
+        } catch (_: NoSuchFieldException) {
+            owner = owner.superclass
         }
-        MissingField
-    } as? Field
+    }
+    fields[name] = MissingField
+    return null
 }
+
+private fun Any.memberOrNull(name: String) = javaClass.fieldOrNull(name)
 
 private fun Any.member(name: String) =
     memberOrNull(name) ?: throw NoSuchFieldException("${javaClass.name}.$name")
@@ -99,24 +119,32 @@ internal fun Any.replaceOptionalCollection(name: String, element: Any) {
     }
 }
 
-/** ここで使う非公開メソッドの引数は、引数なし、整数、真偽値のいずれか。 */
-fun Any.call(name: String, vararg args: Any): Any? {
-    val types =
-        args
-            .map {
-                when (it) {
-                    is Int -> Integer.TYPE
-                    is Boolean -> java.lang.Boolean.TYPE
-                    else -> error("未対応の引数です")
-                }
-            }
-            .toTypedArray()
-    if (methods.size >= CACHE_LIMIT) methods.clear()
-    val method =
-        methods.computeIfAbsent(javaClass to (name + types.contentToString())) {
-            javaClass.findMethod(name, *types).apply { isAccessible = true }
-        }
-    return method.invoke(this, *args)
+/** 型別に解決し、キャッシュ命中時にはキーや反射用の引数配列を作らない。 */
+private fun Class<*>.resolve(
+    cache: ConcurrentHashMap<String, MethodHandle>, name: String, argument: Class<*>? = null,
+): MethodHandle {
+    val method = if (argument == null) findMethod(name) else findMethod(name, argument)
+    val handle = MethodHandles.lookup().unreflect(method)
+    if (cache.size >= CACHE_LIMIT) cache.clear()
+    return cache.putIfAbsent(name, handle) ?: handle
+}
+
+fun Any.call(name: String): Any? {
+    val cache = javaClass.members().noArgs
+    val handle = cache[name] ?: javaClass.resolve(cache, name)
+    return handle.invoke(this)
+}
+
+fun Any.call(name: String, value: Boolean): Any? {
+    val cache = javaClass.members().booleans
+    val handle = cache[name] ?: javaClass.resolve(cache, name, java.lang.Boolean.TYPE)
+    return handle.invoke(this, value)
+}
+
+fun Any.call(name: String, value: Int): Any? {
+    val cache = javaClass.members().integers
+    val handle = cache[name] ?: javaClass.resolve(cache, name, Integer.TYPE)
+    return handle.invoke(this, value)
 }
 
 fun currentContext(): Context? {

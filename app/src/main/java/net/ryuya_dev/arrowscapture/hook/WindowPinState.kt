@@ -31,6 +31,10 @@ internal open class WindowPinState {
         return activity
     }
 
+    /** 空になった時点で一度隠し、有効なフレームに戻った時点で再表示する。 */
+    fun needsRefresh(sameSurface: Boolean, available: Boolean, emptyFrame: Boolean) =
+        if (waiting) available && !emptyFrame else !sameSurface || !available || emptyFrame
+
     fun mustStop(pin: Boolean) = restricted && (!pin || stopping)
 
     fun beginStop(): Boolean {

@@ -14,6 +14,7 @@ import java.lang.reflect.Method
 import java.util.concurrent.ConcurrentHashMap
 import net.ryuya_dev.arrowscapture.Option
 import net.ryuya_dev.arrowscapture.Settings
+import net.ryuya_dev.arrowscapture.parse
 import net.ryuya_dev.arrowscapture.guard.RuntimeHealthGuard
 
 /** 設定の読み取りは初期化スレッドだけで行う。登録をやり直す場合も世代は再利用しない。 */
@@ -31,6 +32,7 @@ class HostRuntime internal constructor(
 
     private val gate = HotReloadGate(onError = ::warn).apply { track() }
     private val transaction = HookTransaction(onError = ::warn)
+    private val deoptimizedClasses = ConcurrentHashMap.newKeySet<Class<*>>()
     private val attemptedDeopt = ConcurrentHashMap.newKeySet<Executable>()
     @Volatile private var options = 0
     @Volatile var ready = false
@@ -43,16 +45,19 @@ class HostRuntime internal constructor(
     internal fun addCleanup(handle: CancelHandle): CancelHandle = transaction.addCleanup(handle)
     internal fun addRetireAction(handle: CancelHandle): CancelHandle = gate.addRetireAction(handle)
 
-    fun updateOptions(prefs: Bundle) {
+    @Suppress("DEPRECATION")
+    fun updateOptions(prefs: Bundle): Int {
         var bits = 0
         for (option in Option.entries) {
-            if (runCatching { prefs.getBoolean(option.key, option.initial) }
-                    .getOrElse { fallbackFor(option) }) bits = bits or (1 shl option.ordinal)
+            if (option.parse { if (prefs.containsKey(option.key)) prefs.get(option.key) else option.initial })
+                bits = bits or option.mask
         }
+        val changed = bits xor options
         options = bits
+        return changed
     }
 
-    fun value(option: Option) = options and (1 shl option.ordinal) != 0
+    fun value(option: Option) = options and option.mask != 0
     fun available() = ready && !health.tripped
     fun active() = available() && value(Option.ENABLED)
 
@@ -66,7 +71,7 @@ class HostRuntime internal constructor(
         type.name.startsWith("android.") || type.name.startsWith("java.") || type.name.startsWith("javax.")
 
     internal fun deoptimizeClassIfSafe(owner: Class<*>) {
-        if (!permitsWork()) return
+        if (owner in deoptimizedClasses || !permitsWork() || !deoptimizedClasses.add(owner)) return
         deoptSession?.deoptimizeClassesSync(owner) ?: InlineDeoptimizer.deoptimizeClasses(
             api, owner, attempted = attemptedDeopt, onError = { _, err -> warn(err) },
         )
@@ -146,12 +151,12 @@ class HostRuntime internal constructor(
     }
 }
 
-internal fun fallbackFor(option: Option) = if (option == Option.ENABLED) false else option.initial
+internal val Option.mask get() = 1 shl ordinal
 
 interface HostHooks {
     fun install(access: Access)
     fun idleForHotReload(): Boolean
-    fun settingsChanged()
+    fun settingsChanged(changed: Int = -1)
     fun suspendHooks()
     fun maintain() {}
     fun dispose()

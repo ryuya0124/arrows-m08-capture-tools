@@ -38,6 +38,8 @@ class RecordingHooks(private val runtime: HostRuntime) : HostHooks {
 
     // 弱いキーの自動削除で解放処理を飛ばさない。終了通知の欠落は定期照合で補う。
     private val sessions = ConcurrentHashMap<Any, Session>()
+    internal var audioAccess: RecordingControllerAccess? = null
+        private set
     @Volatile internal var targetBridge: TargetBridge? = null
     @Volatile internal var windowManager: Any? = null
         private set
@@ -104,6 +106,10 @@ class RecordingHooks(private val runtime: HostRuntime) : HostHooks {
     }
 
     override fun install(access: Access) {
+        // 音声の取得経路がない端末でも映像側の登録は続ける。
+        audioAccess = runCatching {
+            RecordingControllerAccess(access.type("com.android.server.wm.WindowManagerService"))
+        }.onFailure(runtime::warn).getOrNull()
         val owner = access.owner("mirror", "com.android.server.wm.ContentRecorder")
         val updateMirror = access.method(
             "mirror", owner, "updateMirroredSurface", Transaction::class.java,
@@ -179,15 +185,14 @@ class RecordingHooks(private val runtime: HostRuntime) : HostHooks {
                     }
                     if (!runtime.active()) return@runCatching
                     val container = recorder.read("mRecordedWindowContainer") ?: return@runCatching
-                    val rotation = rotationOf(container) ?: return@runCatching
-                    // 180度の回転では縦横の寸法が変わらず、純正側が更新を省く場合がある。
-                    if ((runtime.value(Option.ROTATION) && rotation != session.lastRotation) ||
+                    // 回転情報が一時的に欠けた場合も、固定先のフレームが空になれば映像を隠す。
+                    val rotation = if (runtime.value(Option.ROTATION)) rotationOf(container) else null
+                    if ((rotation != null && rotation != session.lastRotation) ||
                         needsWindowRefresh(session, container)) refresh(recorder, session)
                 }.onFailure { fail(recorder, it) }
             }
             result
         }
-        runtime.deoptimizeClassIfSafe(owner)
     }
 
     private fun pinEnabled() = runtime.active() && runtime.value(Option.SINGLE_WINDOW)
@@ -208,9 +213,10 @@ class RecordingHooks(private val runtime: HostRuntime) : HostHooks {
         val window =
             session.activityRef?.get()?.call("findMainWindow", false) ?: return !session.waiting
         val surface = window.call("getSurfaceControl") as? SurfaceControl
-        if (!session.waiting) return surface !== session.source || !available(window, surface)
-        return available(window, surface) &&
-            (window.read("mWindowFrames")?.read("mFrame") as? Rect)?.isEmpty == false
+        val frame = window.read("mWindowFrames")?.read("mFrame") as? Rect
+        return session.needsRefresh(
+            surface === session.source, available(window, surface), frame?.isEmpty != false,
+        )
     }
 
     private fun available(window: Any, surface: SurfaceControl?): Boolean {
@@ -426,7 +432,8 @@ class RecordingHooks(private val runtime: HostRuntime) : HostHooks {
         return generation
     }
 
-    override fun settingsChanged() {
+    override fun settingsChanged(changed: Int) {
+        if (!videoOptionsChanged(changed)) return
         val generation = cancelChanges()
         sessions.forEach { (recorder, session) ->
             session.handler.postAtTime({
@@ -480,3 +487,8 @@ class RecordingHooks(private val runtime: HostRuntime) : HostHooks {
         }.onFailure { failure -> session.handler.post { runtime.warn(failure) } }
     }
 }
+
+private val videoMask = Option.ENABLED.mask or Option.ROTATION.mask or
+    Option.IGNORE_HALF_TURNS.mask or Option.SINGLE_WINDOW.mask
+
+internal fun videoOptionsChanged(changed: Int) = changed and videoMask != 0

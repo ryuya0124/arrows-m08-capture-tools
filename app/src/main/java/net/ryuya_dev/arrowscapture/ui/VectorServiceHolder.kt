@@ -12,6 +12,8 @@ import io.github.libxposed.service.XposedService
 import io.github.libxposed.service.XposedServiceHelper
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import net.ryuya_dev.arrowscapture.guard.GuardStatusProvider
 import net.ryuya_dev.arrowscapture.BuildConfig
 import net.ryuya_dev.arrowscapture.Settings
 import net.ryuya_dev.arrowscapture.guard.VectorInspection
@@ -30,32 +32,29 @@ object VectorServiceHolder {
     private val initialized = AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val listeners = CopyOnWriteArraySet<Listener>()
-    @Volatile private var currentService: XposedService? = null
+    private val currentService = AtomicReference<XposedService?>()
 
     fun initialize() {
         if (!initialized.compareAndSet(false, true)) return
         XposedServiceHelper.registerListener(
             object : XposedServiceHelper.OnServiceListener {
                 override fun onServiceBind(service: XposedService) {
-                    currentService = service
+                    currentService.set(service)
                     notifyListeners()
                 }
 
                 override fun onServiceDied(service: XposedService) {
-                    if (currentService === service) {
-                        currentService = null
-                        notifyListeners()
-                    }
+                    if (currentService.compareAndSet(service, null)) notifyListeners()
                 }
             }
         )
     }
 
-    fun getService(): XposedService? = currentService
+    fun getService(): XposedService? = currentService.get()
 
     fun addListener(listener: Listener) {
         listeners += listener
-        listener.onServiceStateChanged(currentService)
+        listener.onServiceStateChanged(currentService.get())
     }
 
     fun removeListener(listener: Listener) {
@@ -65,17 +64,19 @@ object VectorServiceHolder {
     /** 画面に表示中の結果は再利用せず、対象プロセスごとに直前の検査を要求する。 */
     internal fun inspectAndReload(context: Context, force: Boolean): VectorInspection {
         check(Looper.myLooper() != Looper.getMainLooper())
-        val service = currentService
+        val service = currentService.get()
+        val reports = if (force) GuardStatusProvider.store(context).all else emptyMap<String, Any>()
         val targets = if (force) runCatching { service?.runningTargets }.getOrNull().orEmpty()
             .filter { it.processName in Settings.scopePackages &&
                 it.state != HookedTarget.State.RELOADING &&
-                (it.state == HookedTarget.State.STALE ||
-                    it.loadedVersionCode != BuildConfig.VERSION_CODE.toLong()) }
+                (it.state == HookedTarget.State.STALE || it.state == HookedTarget.State.FAILED ||
+                    it.loadedVersionCode != BuildConfig.VERSION_CODE.toLong() ||
+                    SettingsUiPolicy.retryFailed(reports, it.processName, it.pid, BuildConfig.VERSION_CODE)) }
             else emptyList()
         var result = inspectAndPublish(context, service)
         for ((index, target) in targets.withIndex()) {
             if (index > 0) result = inspectAndPublish(context, service)
-            if (service == null || currentService !== service ||
+            if (service == null || currentService.get() !== service ||
                 !permitsReload(force, result, SystemClock.elapsedRealtime())) break
             val extras = Bundle().apply { putString(VectorSafetyGate.KEY, result.encode()) }
             runCatching {
@@ -101,6 +102,6 @@ object VectorServiceHolder {
     }
 
     private fun notifyListeners() {
-        mainHandler.post { listeners.forEach { it.onServiceStateChanged(currentService) } }
+        mainHandler.post { listeners.forEach { it.onServiceStateChanged(currentService.get()) } }
     }
 }

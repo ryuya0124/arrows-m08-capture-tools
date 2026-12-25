@@ -8,9 +8,9 @@ import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.os.Bundle
 import android.os.Process
-import java.util.concurrent.atomic.AtomicBoolean
 import net.ryuya_dev.arrowscapture.Option
 import net.ryuya_dev.arrowscapture.Settings
+import net.ryuya_dev.arrowscapture.parse
 import net.ryuya_dev.arrowscapture.guard.GuardReport
 import net.ryuya_dev.arrowscapture.guard.VectorSafetyGate
 
@@ -27,21 +27,25 @@ internal class HostChannel(
         const val PERMISSION = "android.permission.MANAGE_MEDIA_PROJECTION"
     }
 
-    private val registered = AtomicBoolean(false)
+    @Volatile private var registered = false
 
     fun register() {
         val filter = if (system) IntentFilter(UPDATE) else IntentFilter(REQUEST).apply {
             addAction(REPORT)
         }
         context.registerReceiver(this, filter, PERMISSION, null, Context.RECEIVER_EXPORTED)
-        registered.set(true)
+        registered = true
     }
 
+    @Synchronized
     fun close() {
-        if (registered.compareAndSet(true, false)) context.unregisterReceiver(this)
+        if (!registered) return
+        context.unregisterReceiver(this)
+        registered = false
     }
 
     override fun onReceive(context: Context, intent: Intent) {
+        if (!registered) return
         // 送信側にも受信側にも特権を要求し、メインループでは処理を予約するだけにする。
         if (system) {
             if (sentFromPackage == Settings.SYSTEM_UI && intent.action == UPDATE)
@@ -62,6 +66,7 @@ internal class HostChannel(
         context.sendBroadcast(intent, PERMISSION, options.toBundle())
     }
 
+    /** 受信確認は UPDATE の到着時に行う。 */
     fun request() = send(REQUEST)
     fun report(data: GuardReport) {
         check(system && data.host == Settings.SYSTEM)
@@ -80,10 +85,8 @@ internal inline fun SharedPreferences.snapshot(
     putLong: (String, Long) -> Unit,
     putString: (String, String?) -> Unit,
 ) {
-    for (option in Option.entries) {
-        putBoolean(option.key, runCatching { getBoolean(option.key, option.initial) }
-            .getOrElse { fallbackFor(option) })
-    }
-    putLong(Settings.RESET, runCatching { getLong(Settings.RESET, 0L) }.getOrDefault(0L))
-    putString(VectorSafetyGate.KEY, runCatching { getString(VectorSafetyGate.KEY, null) }.getOrDefault(null))
+    val values = all
+    for (option in Option.entries) putBoolean(option.key, option.parse(values))
+    putLong(Settings.RESET, values[Settings.RESET] as? Long ?: 0L)
+    putString(VectorSafetyGate.KEY, values[VectorSafetyGate.KEY] as? String)
 }

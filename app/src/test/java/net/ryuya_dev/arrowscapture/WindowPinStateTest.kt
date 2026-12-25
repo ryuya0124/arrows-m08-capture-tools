@@ -1,5 +1,7 @@
 package net.ryuya_dev.arrowscapture
 
+import net.ryuya_dev.arrowscapture.hook.mask
+import net.ryuya_dev.arrowscapture.hook.videoOptionsChanged
 import net.ryuya_dev.arrowscapture.hook.WindowPinState
 import org.junit.Assert.*
 import org.junit.Test
@@ -53,5 +55,28 @@ class WindowPinStateTest {
         assertTrue(state.beginStop())
         assertTrue(state.mustStop(pin = true))
         assertNull(state.activity { error("停止中に対象を選び直しました") })
+    }
+
+    @Test
+    fun emptyFrameHidesPinnedWindowOnceAndRefreshesWhenTheFrameReturns() {
+        val state = WindowPinState()
+        state.activity { Any() }
+        assertFalse(state.needsRefresh(true, true, false))
+        assertTrue(state.needsRefresh(true, true, true))
+        assertTrue(state.needsRefresh(false, true, false))
+        state.waiting = true
+        assertFalse(state.needsRefresh(true, true, true))
+        assertFalse(state.needsRefresh(true, false, false))
+        assertTrue(state.needsRefresh(true, true, false))
+    }
+
+    @Test
+    fun audioChangesAloneDoNotScheduleVideoUpdates() {
+        assertFalse(videoOptionsChanged(0))
+        assertFalse(videoOptionsChanged(Option.APP_AUDIO_ONLY.mask))
+        for (option in Option.entries.filterNot { it == Option.APP_AUDIO_ONLY }) {
+            assertTrue(videoOptionsChanged(option.mask))
+            assertTrue(videoOptionsChanged(Option.APP_AUDIO_ONLY.mask or option.mask))
+        }
     }
 }

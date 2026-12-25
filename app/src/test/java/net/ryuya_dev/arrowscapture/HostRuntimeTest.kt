@@ -3,7 +3,6 @@ package net.ryuya_dev.arrowscapture
 import dev.ryuya.xposedkit.AutoDeoptSession
 import net.ryuya_dev.arrowscapture.guard.RuntimeHealthGuard
 import net.ryuya_dev.arrowscapture.hook.HostRuntime
-import net.ryuya_dev.arrowscapture.hook.fallbackFor
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -131,10 +130,26 @@ class HostRuntimeTest {
 
     @Test
     fun unreadablePreferencesDisableHooksAndKeepAudioRestricted() {
-        assertFalse(fallbackFor(Option.ENABLED))
-        assertTrue(fallbackFor(Option.APP_AUDIO_ONLY))
-        for (option in Option.entries.filterNot { it == Option.ENABLED }) {
-            assertEquals(option.initial, fallbackFor(option))
+        for (option in Option.entries) {
+            val fallback = option != Option.ENABLED && option.initial
+            assertEquals(fallback, option.parse { error("読み取り失敗") })
+            assertEquals(fallback, option.parse(mapOf(option.key to "不正")))
+            assertEquals(fallback, option.parse(mapOf(option.key to null)))
+            assertEquals(option.initial, option.parse(emptyMap<String, Any>()))
+            assertEquals(!option.initial, option.parse(mapOf(option.key to !option.initial)))
         }
+    }
+
+    @Test
+    fun aDeferredClassIsRetriedButACompletedClassIsNotEnumeratedAgain() {
+        var checks = 0
+        val runtime = HostRuntime(api, RuntimeHealthGuard()) { ++checks > 1 }
+        val owner = Recorder::class.java
+        runtime.deoptimizeClassIfSafe(owner)
+        assertTrue(deoptimized.isEmpty())
+        runtime.hook(owner.getDeclaredMethod("start")) { it.proceed() }
+        runtime.hook(owner.getDeclaredMethod("prepare")) { it.proceed() }
+        assertEquals(2, checks)
+        assertEquals(3, deoptimized.size)
     }
 }

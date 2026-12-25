@@ -12,6 +12,7 @@ internal data class GuardReport(
     val strikes: Int,
     val source: String,
     val epoch: Long,
+    val audioUnavailable: Boolean = false,
 ) {
     fun toBundle() = Bundle().apply {
         putString("host", host)
@@ -21,6 +22,7 @@ internal data class GuardReport(
         putInt("strikes", strikes)
         putString("source", source)
         putLong("epoch", epoch)
+        putBoolean("audioUnavailable", audioUnavailable)
     }
 
     companion object {
@@ -42,6 +44,7 @@ internal data class GuardReport(
             if (pid <= 0 || version <= 0 || strikes < 0 || epoch < 0 || source.isBlank()) return null
             return GuardReport(
                 host, pid, version, field("blocked") as? Boolean ?: return null, strikes, source, epoch,
+                field("audioUnavailable") == true,
             )
         }
     }

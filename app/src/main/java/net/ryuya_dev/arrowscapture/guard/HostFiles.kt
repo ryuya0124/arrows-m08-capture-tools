@@ -2,6 +2,8 @@ package net.ryuya_dev.arrowscapture.guard
 
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.file.Files
+import java.nio.file.NoSuchFileException
 import java.util.Properties
 import java.util.concurrent.ConcurrentHashMap
 import net.ryuya_dev.arrowscapture.Settings
@@ -26,8 +28,14 @@ class HostFiles(host: String, deviceData: String) {
     companion object {
         private val locks = ConcurrentHashMap<String, Any>()
 
-        fun read(file: File): Properties =
-            Properties().apply { if (file.isFile) file.inputStream().use { load(it) } }
+        fun read(file: File): Properties {
+            val input = try {
+                Files.newInputStream(file.toPath())
+            } catch (_: NoSuchFileException) {
+                return Properties()
+            }
+            return input.use { Properties().apply { load(it) } }
+        }
 
         /** 同じディレクトリ内で置換し、読み手には常に完全なファイルだけを見せる。 */
         fun <T> update(file: File, change: (Properties) -> T): T {
@@ -42,8 +50,10 @@ class HostFiles(host: String, deviceData: String) {
         private fun <T> updateLocked(file: File, change: (Properties) -> T): T {
             FileOutputStream(File(file.parentFile, file.name + ".lock")).use { stream ->
                 stream.channel.lock().use {
-                    val data = runCatching { read(file) }.getOrDefault(Properties())
+                    val original = read(file)
+                    val data = Properties().apply { putAll(original) }
                     val result = change(data)
+                    if (data == original) return result
                     val temp = File.createTempFile(file.name, ".tmp", file.parentFile)
                     try {
                         FileOutputStream(temp).use { out ->
