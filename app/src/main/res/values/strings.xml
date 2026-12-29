@@ -46,4 +46,28 @@
     <string name="vector_restarted">システム再起動後の検査が未完了です（RESTARTED）。再読込を停止しています。</string>
     <string name="vector_no_root">root未許可のためFD直接検査不可（通常起動中）</string>
     <string name="vector_unknown">Vector dex2oat を確認できません（UNKNOWN）。root 権限を確認してください。再読込を停止しています。</string>
+
+    <string name="open_source_licenses">オープンソースライセンス</string>
+    <string name="license_close">閉じる</string>
+    <string name="license_back">一覧に戻る</string>
+    <string name="license_read_error">ライセンス本文を読み込めませんでした。</string>
+    <string name="license_version">%1$s %2$s</string>
+    <string name="license_document">%1$s\n%2$s\n\n%3$s</string>
+    <string name="license_dexkit">DexKit</string>
+    <string name="license_libcxx">LLVM libc++</string>
+    <string name="license_flatbuffers">FlatBuffers</string>
+    <string name="license_libxposed_service">libxposed service</string>
+    <string name="license_libxposed_interface">libxposed interface</string>
+    <string name="license_xposed_runtime_kit">xposed-runtime-kit</string>
+    <string name="license_material">Material Components</string>
+    <string name="license_androidx">AndroidX</string>
+    <string name="license_kotlin">Kotlin</string>
+    <string name="license_kotlin_jdk7">kotlin-stdlib-jdk7</string>
+    <string name="license_kotlin_jdk8">kotlin-stdlib-jdk8</string>
+    <string name="license_coroutines_android">kotlinx-coroutines-android</string>
+    <string name="license_coroutines_core">kotlinx-coroutines-core-jvm</string>
+    <string name="license_jetbrains_annotations">JetBrains Annotations</string>
+    <string name="license_jspecify">JSpecify</string>
+    <string name="license_error_prone">Error Prone Annotations</string>
+    <string name="license_listenable_future">Guava ListenableFuture</string>
 </resources>

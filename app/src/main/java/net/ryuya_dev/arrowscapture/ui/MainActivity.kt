@@ -118,6 +118,13 @@ class MainActivity : AppCompatActivity() {
             text = getString(R.string.version, BuildConfig.VERSION_NAME)
             textAlignment = View.TEXT_ALIGNMENT_CENTER
         }
+        list.addView(
+            MaterialButton(this, null, androidx.appcompat.R.attr.borderlessButtonStyle).apply {
+                setText(R.string.open_source_licenses)
+                setOnClickListener { LicenseDialog().show(supportFragmentManager, "licenses") }
+            },
+            -1, -2,
+        )
     }
 
     override fun onStart() {

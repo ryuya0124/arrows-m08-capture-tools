@@ -25,8 +25,8 @@ android {
         applicationId = "net.ryuya_dev.arrowscapture"
         minSdk = 35
         targetSdk = 36
-        versionCode = 8
-        versionName = "1.0.4"
+        versionCode = 9
+        versionName = "1.0.5"
 
         ndk {
             // M08 (MT6897) は 64bit arm64-v8a 専用のため不要 ABI を除外して APK を軽量化
@@ -91,7 +91,7 @@ android {
             useLegacyPackaging = false
         }
         resources {
-            // libxposed メタデータ (META-INF/xposed/**) 以外の不要なリソース・メタファイルを徹底除外
+            // ライセンス本文は Java リソースとは別に assets/legal/ に同梱する。
             excludes +=
                 listOf(
                     "DebugProbesKt.bin",
@@ -115,6 +115,17 @@ dependencies {
     implementation("dev.ryuya.xposedkit:xposed-runtime-kit:0.2.2")
     implementation("org.luckypray:dexkit:2.3.1")
     implementation("com.google.android.material:material:1.14.0")
+}
+
+// 依存や原文だけが変わった場合も、配布対象とライセンス一覧を再照合する。
+tasks.withType<Test>().configureEach {
+    val releaseModules = configurations.named("releaseRuntimeClasspath")
+        .flatMap { it.incoming.artifacts.resolvedArtifacts }
+        .map { artifacts -> artifacts.map { it.id.componentIdentifier.displayName }.sorted().joinToString(",") }
+    inputs.property("releaseModules", releaseModules)
+    inputs.dir("src/main/assets/legal")
+    inputs.file(rootProject.file("LICENSE"))
+    doFirst { systemProperty("releaseModules", releaseModules.get()) }
 }
 
 // リリース用のコードでもローカル単体テストを実行できるようにする。

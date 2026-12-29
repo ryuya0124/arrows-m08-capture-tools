@@ -46,4 +46,28 @@
     <string name="vector_restarted">System restarted (RESTARTED). Reload is blocked until verification succeeds.</string>
     <string name="vector_no_root">Root access not granted. Direct FD inspection unavailable (normal boot).</string>
     <string name="vector_unknown">Cannot verify Vector dex2oat (UNKNOWN). Check root access. Reload is blocked.</string>
+
+    <string name="open_source_licenses">Open Source Licenses</string>
+    <string name="license_close">Close</string>
+    <string name="license_back">Back to list</string>
+    <string name="license_read_error">Could not read the license text.</string>
+    <string name="license_version">%1$s %2$s</string>
+    <string name="license_document">%1$s\n%2$s\n\n%3$s</string>
+    <string name="license_dexkit">DexKit</string>
+    <string name="license_libcxx">LLVM libc++</string>
+    <string name="license_flatbuffers">FlatBuffers</string>
+    <string name="license_libxposed_service">libxposed service</string>
+    <string name="license_libxposed_interface">libxposed interface</string>
+    <string name="license_xposed_runtime_kit">xposed-runtime-kit</string>
+    <string name="license_material">Material Components</string>
+    <string name="license_androidx">AndroidX</string>
+    <string name="license_kotlin">Kotlin</string>
+    <string name="license_kotlin_jdk7">kotlin-stdlib-jdk7</string>
+    <string name="license_kotlin_jdk8">kotlin-stdlib-jdk8</string>
+    <string name="license_coroutines_android">kotlinx-coroutines-android</string>
+    <string name="license_coroutines_core">kotlinx-coroutines-core-jvm</string>
+    <string name="license_jetbrains_annotations">JetBrains Annotations</string>
+    <string name="license_jspecify">JSpecify</string>
+    <string name="license_error_prone">Error Prone Annotations</string>
+    <string name="license_listenable_future">Guava ListenableFuture</string>
 </resources>
