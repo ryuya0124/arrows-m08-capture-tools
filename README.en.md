@@ -57,3 +57,9 @@ Outputs are in `app/build/outputs/apk/{debug,release}/`. Release uses R8 and res
 ## License
 
 [MIT](LICENSE). Includes code adapted from arrows-m08-fjhome-tweaks and GalaxyCaptureTools.
+
+## Support development
+
+If this project helps you, consider supporting my work on [GitHub Sponsors](https://github.com/sponsors/ryuya0124).
+
+[![Support development](https://img.shields.io/badge/Sponsor-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/ryuya0124)
